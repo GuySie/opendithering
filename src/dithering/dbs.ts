@@ -24,6 +24,8 @@ export interface DbsParams {
   onPass?: (pass: number, accepted: number, E: number, idx: Uint8Array) => void
   /** Use the palette's measured mixing model (if it has one): see dbsRefineMixing. */
   useMixing?: boolean
+  /** Eye-model filter shape (default 'gaussian'): see EyeModel. */
+  eyeModel?: EyeModel
 }
 
 export interface DbsStats {
@@ -55,18 +57,50 @@ export function eyeSigmaPx(alpha: number, viewingDistanceCm: number, ppi: number
 }
 
 /**
- * 1-D autocorrelation of a normalised, sampled Gaussian of the given σ.
- * Returns q with q[radius + d] = Σ_i k[i]·k[i+d] for d ∈ [−radius, radius] (radius = 2·ceil(3σ)).
+ * Eye-model filter shape. Both derive from the same Kolpatzik & Bouman CSF, exp(−α·f), with scale
+ * b = (α/2π) / pixelAngleDeg (eyeSigmaPx):
+ *  - 'gaussian': a Gaussian of σ = b. Its response exp(−2π²b²f²) falls off far faster than the CSF at high
+ *    frequencies, so it rates fine texture nearly invisible: for 2-px clumps (f = 0.25 cyc/px) at 282 PPI and
+ *    40 cm it is ~30× less sensitive than exp(−2πbf). Harmless for linear DBS, but model-based DBS (which has a
+ *    reason to clump same-ink dots) exploits it, and the clumps were visibly coarse on the panel.
+ *  - 'csf': per axis the exact 1-D inverse transform of exp(−2πb|f|), a Cauchy (Lorentzian) curve b/(π(b²+x²)),
+ *    integrated over each pixel in closed form; the 2-D filter is the separable product, so it equals the CSF
+ *    along both axes (exp(−2πb(|fx|+|fy|)) — somewhat less sensitive on diagonals). Its 1/x² tails are cut at
+ *    CSF_RADIUS·b (~10% of the mass, renormalised).
+ */
+export type EyeModel = 'gaussian' | 'csf'
+const CSF_RADIUS = 6
+
+/** Normalised 1-D eye-model kernel of the given scale, odd length (centre at the middle). */
+function eyeKernel(scale: number, model: EyeModel): Float64Array {
+  const r = Math.max(1, Math.ceil((model === 'csf' ? CSF_RADIUS : 3) * scale))
+  const k = new Float64Array(2 * r + 1)
+  for (let i = -r; i <= r; i++) {
+    k[i + r] = model === 'csf'
+      ? Math.atan((i + 0.5) / scale) - Math.atan((i - 0.5) / scale)   // ∫ over the pixel of b/(π(b²+x²)), ×π
+      : Math.exp(-(i * i) / (2 * scale * scale))
+  }
+  let sum = 0
+  for (const v of k) sum += v
+  for (let i = 0; i < k.length; i++) k[i] /= sum
+  return k
+}
+
+/** The luminance and chrominance eye models for these parameters (scales in pixels and the autocorrelations). */
+function eyeModels(params: DbsParams) {
+  const model = params.eyeModel ?? 'gaussian'
+  const sigmaLum = eyeSigmaPx(ALPHA_LUM, params.viewingDistanceCm, params.ppi)
+  const sigmaChroma = eyeSigmaPx(ALPHA_CHROMA, params.viewingDistanceCm, params.ppi)
+  return { sigmaLum, sigmaChroma, lum: kernelAutocorr(eyeKernel(sigmaLum, model)), chroma: kernelAutocorr(eyeKernel(sigmaChroma, model)) }
+}
+
+/**
+ * 1-D autocorrelation of a normalised kernel k (odd length 2r+1).
+ * Returns q with q[radius + d] = Σ_i k[i]·k[i+d] for d ∈ [−radius, radius] (radius = 2r).
  * The 2-D c_pp is separable: c_pp(dx, dy) = q[dx]·q[dy].
  */
-function gaussianAutocorr(sigma: number): { q: Float64Array; radius: number } {
-  const r = Math.max(1, Math.ceil(3 * sigma))
-  const k = new Float64Array(2 * r + 1)
-  let sum = 0
-  for (let i = -r; i <= r; i++) { k[i + r] = Math.exp(-(i * i) / (2 * sigma * sigma)); sum += k[i + r] }
-  for (let i = 0; i < k.length; i++) k[i] /= sum
-
-  const radius = 2 * r
+function kernelAutocorr(k: Float64Array): { q: Float64Array; radius: number } {
+  const radius = k.length - 1
   const q = new Float64Array(2 * radius + 1)
   for (let d = -radius; d <= radius; d++) {
     let s = 0
@@ -141,10 +175,7 @@ export function dbsRefine(
   for (let i = 0; i < N; i++) toYyCxCz(target.data[i * 4], target.data[i * 4 + 1], target.data[i * 4 + 2], g, i * 3)
 
   // Eye model: channel 0 = luminance (Yy), channels 1–2 = chrominance (Cx, Cz)
-  const sigmaLum = eyeSigmaPx(ALPHA_LUM, params.viewingDistanceCm, params.ppi)
-  const sigmaChroma = eyeSigmaPx(ALPHA_CHROMA, params.viewingDistanceCm, params.ppi)
-  const lum = gaussianAutocorr(sigmaLum)
-  const chroma = gaussianAutocorr(sigmaChroma)
+  const { sigmaLum, sigmaChroma, lum, chroma } = eyeModels(params)
   const models: ChannelModel[] = [lum, chroma, chroma]
   const q0 = models.map(m => m.q[m.radius] * m.q[m.radius]) // c_pp(0, 0) per channel
 
@@ -338,10 +369,7 @@ function dbsRefineMixing(target: ImageData, initIdx: Uint8Array, palette: Palett
   const g = new Float64Array(N * 3)
   for (let i = 0; i < N; i++) toYyCxCz(target.data[i * 4], target.data[i * 4 + 1], target.data[i * 4 + 2], g, i * 3)
 
-  const sigmaLum = eyeSigmaPx(ALPHA_LUM, params.viewingDistanceCm, params.ppi)
-  const sigmaChroma = eyeSigmaPx(ALPHA_CHROMA, params.viewingDistanceCm, params.ppi)
-  const lum = gaussianAutocorr(sigmaLum)
-  const chroma = gaussianAutocorr(sigmaChroma)
+  const { sigmaLum, sigmaChroma, lum, chroma } = eyeModels(params)
   const models: ChannelModel[] = [lum, chroma, chroma]
   const cpp = (ch: number, dx: number, dy: number): number => {
     const { q, radius } = models[ch]
