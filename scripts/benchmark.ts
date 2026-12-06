@@ -39,7 +39,7 @@ class ImageDataPolyfill {
 ;(globalThis as unknown as { ImageData: unknown }).ImageData = ImageDataPolyfill
 
 const { getAllAlgorithms } = await import('../src/dithering/index')
-const { dbsRefine, indicesFromMeasured, measuredFromIndices } = await import('../src/dithering/dbs')
+const { dbsRefineStrips, indicesFromMeasured, measuredFromIndices } = await import('../src/dithering/dbs')
 const { applyAdjustments, ditherStep } = await import('../src/processing/pipeline')
 const { applyTuneReferenceMapping } = await import('../src/processing/colortune')
 const { applyHighlightLift } = await import('../src/processing/tone')
@@ -280,7 +280,7 @@ for (const { name, img } of images) {
   // DBS refine starting from Floyd-Steinberg
   const dbsTarget = cloneImg(target)
   applyHighlightLift(dbsTarget.data, palette, highlightLift, liftTolerance === '' ? undefined : parseFloat(liftTolerance), settings.compressDynamicRange && settings.drcMode === 'whitepoint')
-  const { idx, stats } = dbsRefine(dbsTarget, indicesFromMeasured(fsOut!, palette), palette, { viewingDistanceCm: distanceCm, ppi, maxPasses })
+  const { idx, stats } = dbsRefineStrips(dbsTarget, indicesFromMeasured(fsOut!, palette), palette, { viewingDistanceCm: distanceCm, ppi, maxPasses })
   score(highlightLift > 0 ? `DBS (from Floyd-Steinberg, highlight lift ${highlightLift})` : 'DBS (from Floyd-Steinberg)', measuredFromIndices(idx, target.width, target.height, palette), stats.ms)
 
   rows.sort((a, b) => a.targetMean - b.targetMean)

@@ -22,8 +22,23 @@ export interface DbsParams {
   /** Called after each pass with the number of accepted changes, the current E and the
    *  current palette indices (the live buffer: copy it to keep it). */
   onPass?: (pass: number, accepted: number, E: number, idx: Uint8Array) => void
-  /** Use the palette's measured mixing model (if it has one): see dbsRefineMixing. */
+  /** Use the palette's measured mixing model (if it has one): see makeMixingEngine. */
   useMixing?: boolean
+}
+
+/** The image a refine works on: an ImageData, or just its pixels (workers get plain slabs). */
+export interface DbsImage { data: Uint8ClampedArray; width: number; height: number }
+
+/** Restricts a refine to rows [y0, y1) of the image it is given (a strip's slab, see "Strips" below). */
+interface RowRange { y0: number; y1: number }
+
+interface RefineResult {
+  idx: Uint8Array
+  stats: DbsStats
+  /** Σ e·c_pe over the visited rows before the search: those rows' share of E. */
+  energy: number
+  /** Sum of the accepted changes' ΔE. */
+  deltaE: number
 }
 
 export interface DbsStats {
@@ -36,6 +51,10 @@ export interface DbsStats {
   ms: number
   /** True when the palette's measured mixing model was used. */
   mixing?: boolean
+  /** Strips the image was split into (dbsRefineStrips / the worker pool); absent for the raster search. */
+  strips?: number
+  /** Workers used by the pool. */
+  workers?: number
 }
 
 // Kolpatzik & Bouman exponential CSF decay constants, exp(−α·f) with f in cycles/degree.
@@ -43,8 +62,10 @@ export interface DbsStats {
 const ALPHA_LUM = 0.193
 const ALPHA_CHROMA = 0.419
 
+const LINEAR = Float64Array.from({ length: 256 }, (_, v) => srgbToLinear(v))
+
 function toYyCxCz(r: number, g: number, b: number, out: Float64Array, o: number): void {
-  const [y, cx, cz] = linearToYyCxCz(srgbToLinear(r), srgbToLinear(g), srgbToLinear(b))
+  const [y, cx, cz] = linearToYyCxCz(LINEAR[r], LINEAR[g], LINEAR[b])
   out[o] = y; out[o + 1] = cx; out[o + 2] = cz
 }
 
@@ -79,25 +100,31 @@ function gaussianAutocorr(sigma: number): { q: Float64Array; radius: number } {
   return { q, radius }
 }
 
-/** c = c_pp ∗ e for one channel, via two separable 1-D passes. Outside the image e is 0. */
-function correlate(e: Float64Array, w: number, h: number, q: Float64Array, radius: number): Float64Array {
+/**
+ * c = c_pp ∗ e for one channel, via two separable 1-D passes. Outside the image e is 0.
+ * Only rows [y0, y1) of the result are computed (the rest stay 0).
+ */
+function correlate(e: Float64Array, w: number, h: number, q: Float64Array, radius: number, y0 = 0, y1 = h): Float64Array {
+  // Horizontal pass, for the rows the vertical pass will read
+  const ty0 = Math.max(0, y0 - radius), ty1 = Math.min(h, y1 + radius)
   const tmp = new Float64Array(w * h)
-  for (let y = 0; y < h; y++) {
+  for (let y = ty0; y < ty1; y++) {
     const row = y * w
     for (let x = 0; x < w; x++) {
       let s = 0
-      const lo = Math.max(-radius, -x), hi = Math.min(radius, w - 1 - x)
-      for (let d = lo; d <= hi; d++) s += q[d + radius] * e[row + x + d]
+      const lo = x < radius ? -x : -radius, hi = x + radius >= w ? w - 1 - x : radius
+      for (let d = lo, i = row + x + lo, qi = lo + radius; d <= hi; d++, i++, qi++) s += q[qi] * e[i]
       tmp[row + x] = s
     }
   }
+  // Vertical pass, row by row: each output row accumulates its source rows in order of d
   const out = new Float64Array(w * h)
-  for (let y = 0; y < h; y++) {
+  for (let y = y0; y < y1; y++) {
     const lo = Math.max(-radius, -y), hi = Math.min(radius, h - 1 - y)
-    for (let x = 0; x < w; x++) {
-      let s = 0
-      for (let d = lo; d <= hi; d++) s += q[d + radius] * tmp[(y + d) * w + x]
-      out[y * w + x] = s
+    const o = y * w
+    for (let d = lo; d <= hi; d++) {
+      const qd = q[d + radius], t = (y + d) * w
+      for (let x = 0; x < w; x++) out[o + x] += qd * tmp[t + x]
     }
   }
   return out
@@ -116,29 +143,51 @@ function totalError(errs: Float64Array[], models: ChannelModel[], w: number, h: 
   return E
 }
 
+// How far (in rows) from a visited pixel a trial reads c_pe: its swap partner (1) and, with the
+// mixing model, the partner's direct neighbours (2).
+const READ_MARGIN = 2
+
 const NEIGHBOURS: [number, number][] = [
   [-1, -1], [0, -1], [1, -1],
   [-1,  0],          [1,  0],
   [-1,  1], [0,  1], [1,  1],
 ]
 
+/** Raster-order DBS over the whole image, single-threaded: the reference search. */
 export function dbsRefine(
-  target: ImageData,
+  target: DbsImage,
   initIdx: Uint8Array,
   palette: Palette,
   params: DbsParams,
 ): { idx: Uint8Array; stats: DbsStats } {
-  if (params.useMixing && palette.mixing) return dbsRefineMixing(target, initIdx, palette, params)
-  const t0 = performance.now()
-  const w = target.width, h = target.height, N = w * h
-  const K = palette.colors.length
-  const idx = new Uint8Array(initIdx)
+  const { idx, stats } = makeEngine(palette, params, target.width)(target, initIdx, params.maxPasses, undefined, params.onPass)
+  return { idx, stats }
+}
 
-  // Palette and target in YyCxCz
+type OnPass = NonNullable<DbsParams['onPass']>
+type EngineParams = Pick<DbsParams, 'viewingDistanceCm' | 'ppi' | 'useMixing'>
+
+/**
+ * A search set up for one palette, viewing geometry and image width, to be run on any number of
+ * images (strip slabs) of that width. Everything a pixel visit calls is created once here and
+ * reads the current image through variables that run() assigns: a worker runs hundreds of strip
+ * jobs, and functions created afresh per job would be re-optimised by the JS engine every time
+ * (measured: ~30% slower).
+ */
+type Engine = (target: DbsImage, initIdx: Uint8Array, maxPasses: number, rows?: RowRange, onPass?: OnPass) => RefineResult
+
+function makeEngine(palette: Palette, params: EngineParams, w: number): Engine {
+  return params.useMixing && palette.mixing ? makeMixingEngine(palette, params, w) : makeLinearEngine(palette, params, w)
+}
+
+const NO_FLOATS = new Float64Array(0)
+
+function makeLinearEngine(palette: Palette, params: EngineParams, w: number): Engine {
+  const K = palette.colors.length
+
+  // Palette in YyCxCz
   const P = new Float64Array(K * 3)
   palette.colors.forEach((c, i) => toYyCxCz(c.measured[0], c.measured[1], c.measured[2], P, i * 3))
-  const g = new Float64Array(N * 3)
-  for (let i = 0; i < N; i++) toYyCxCz(target.data[i * 4], target.data[i * 4 + 1], target.data[i * 4 + 2], g, i * 3)
 
   // Eye model: channel 0 = luminance (Yy), channels 1–2 = chrominance (Cx, Cz)
   const sigmaLum = eyeSigmaPx(ALPHA_LUM, params.viewingDistanceCm, params.ppi)
@@ -148,32 +197,15 @@ export function dbsRefine(
   const models: ChannelModel[] = [lum, chroma, chroma]
   const q0 = models.map(m => m.q[m.radius] * m.q[m.radius]) // c_pp(0, 0) per channel
 
-  // Error and correlation buffers per channel
-  const buildErr = (): Float64Array[] => {
-    const errs = [new Float64Array(N), new Float64Array(N), new Float64Array(N)]
-    for (let i = 0; i < N; i++) {
-      const p = idx[i] * 3
-      errs[0][i] = P[p] - g[i * 3]
-      errs[1][i] = P[p + 1] - g[i * 3 + 1]
-      errs[2][i] = P[p + 2] - g[i * 3 + 2]
-    }
-    return errs
-  }
-  const errs = buildErr()
-  // c_pe interleaved per pixel ([Yy, Cx, Cz] at m·3): a trial reads all three channels of a
-  // pixel at once, and Cx/Cz share the chroma kernel, so one sweep updates both.
-  const cpe = new Float64Array(N * 3)
-  let E = 0
-  for (let ch = 0; ch < 3; ch++) {
-    const c = correlate(errs[ch], w, h, models[ch].q, models[ch].radius)
-    const e = errs[ch]
-    for (let i = 0; i < N; i++) { cpe[i * 3 + ch] = c[i]; E += e[i] * c[i] }
-  }
-  const initialE = E
-
   // Swap constant per channel and neighbour direction: c_pp(0) − c_pp(dx, dy)
   const swapConst = models.map((m, ch) => NEIGHBOURS.map(([dx, dy]) =>
     q0[ch] - m.q[m.radius + dx] * m.q[m.radius + dy]))
+
+  // The image being refined (assigned by run)
+  let h = 0
+  // c_pe interleaved per pixel ([Yy, Cx, Cz] at m·3): a trial reads all three channels of a
+  // pixel at once, and Cx/Cz share the chroma kernel, so one sweep updates both.
+  let cpe = NO_FLOATS
 
   // Add a·c_pp(· − m) into the luminance channel of c_pe, clipped to the image.
   // Walks each kernel row with running indices instead of recomputing them per element.
@@ -209,88 +241,128 @@ export function dbsRefine(
     }
   }
 
-  const acceptedPerPass: number[] = []
   const EPS = 1e-9
 
-  for (let pass = 0; pass < params.maxPasses; pass++) {
-    let accepted = 0
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const m = y * w + x
-        const k = idx[m]
-        const pk = k * 3
-        const c0 = cpe[m * 3], c1 = cpe[m * 3 + 1], c2 = cpe[m * 3 + 2]
+  return function run(target, initIdx, maxPasses, rows, onPass) {
+    const t0 = performance.now()
+    h = target.height
+    const N = w * h
+    const idx = new Uint8Array(initIdx)
 
-        let bestDE = -EPS, bestKind = 0, bestJ = 0, bestN = 0, bestDir = 0
+    // Target in YyCxCz
+    const g = new Float64Array(N * 3)
+    for (let i = 0; i < N; i++) toYyCxCz(target.data[i * 4], target.data[i * 4 + 1], target.data[i * 4 + 2], g, i * 3)
 
-        // Toggles
-        for (let j = 0; j < K; j++) {
-          if (j === k) continue
-          const pj = j * 3
-          const a0 = P[pj] - P[pk], a1 = P[pj + 1] - P[pk + 1], a2 = P[pj + 2] - P[pk + 2]
-          const dE = q0[0] * a0 * a0 + q0[1] * a1 * a1 + q0[2] * a2 * a2
-            + 2 * (a0 * c0 + a1 * c1 + a2 * c2)
-          if (dE < bestDE) { bestDE = dE; bestKind = 1; bestJ = j }
-        }
+    // Error and correlation buffers per channel
+    const buildErr = (): Float64Array[] => {
+      const errs = [new Float64Array(N), new Float64Array(N), new Float64Array(N)]
+      for (let i = 0; i < N; i++) {
+        const p = idx[i] * 3
+        errs[0][i] = P[p] - g[i * 3]
+        errs[1][i] = P[p + 1] - g[i * 3 + 1]
+        errs[2][i] = P[p + 2] - g[i * 3 + 2]
+      }
+      return errs
+    }
+    const errs = buildErr()
+    // With a row range, c_pe is only needed (and only correct) on the rows a trial can read.
+    const ya = rows ? rows.y0 : 0, yb = rows ? rows.y1 : h
+    const ca = Math.max(0, ya - READ_MARGIN), cb = Math.min(h, yb + READ_MARGIN)
+    cpe = new Float64Array(N * 3)
+    let E = 0
+    for (let ch = 0; ch < 3; ch++) {
+      const c = correlate(errs[ch], w, h, models[ch].q, models[ch].radius, ca, cb)
+      const e = errs[ch]
+      for (let i = ca * w; i < cb * w; i++) cpe[i * 3 + ch] = c[i]
+      for (let i = ya * w; i < yb * w; i++) E += e[i] * c[i]
+    }
+    const initialE = E
 
-        // Swaps with differing 8-neighbours
-        for (let d = 0; d < 8; d++) {
-          const nx = x + NEIGHBOURS[d][0], ny = y + NEIGHBOURS[d][1]
-          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
-          const n = ny * w + nx
-          const kn = idx[n]
-          if (kn === k) continue
-          const pn = kn * 3
-          const a0 = P[pn] - P[pk], a1 = P[pn + 1] - P[pk + 1], a2 = P[pn + 2] - P[pk + 2]
-          const dE =
-            2 * a0 * a0 * swapConst[0][d] + 2 * a0 * (c0 - cpe[n * 3]) +
-            2 * a1 * a1 * swapConst[1][d] + 2 * a1 * (c1 - cpe[n * 3 + 1]) +
-            2 * a2 * a2 * swapConst[2][d] + 2 * a2 * (c2 - cpe[n * 3 + 2])
-          if (dE < bestDE) { bestDE = dE; bestKind = 2; bestN = n; bestDir = d }
-        }
+    const acceptedPerPass: number[] = []
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let accepted = 0
+      for (let y = ya; y < yb; y++) {
+        for (let x = 0; x < w; x++) {
+          const m = y * w + x
+          const k = idx[m]
+          const pk = k * 3
+          const c0 = cpe[m * 3], c1 = cpe[m * 3 + 1], c2 = cpe[m * 3 + 2]
 
-        if (bestKind === 0) continue
-        accepted++
-        E += bestDE
+          let bestDE = -EPS, bestKind = 0, bestJ = 0, bestN = 0, bestDir = 0
 
-        if (bestKind === 1) {
-          const pj = bestJ * 3
-          addLum(x, y, P[pj] - P[pk])
-          addChroma(x, y, P[pj + 1] - P[pk + 1], P[pj + 2] - P[pk + 2])
-          idx[m] = bestJ
-        } else {
-          const kn = idx[bestN]
-          const pn = kn * 3
-          const nx = x + NEIGHBOURS[bestDir][0], ny = y + NEIGHBOURS[bestDir][1]
-          const a0 = P[pn] - P[pk], a1 = P[pn + 1] - P[pk + 1], a2 = P[pn + 2] - P[pk + 2]
-          addLum(x, y, a0)
-          addLum(nx, ny, -a0)
-          addChroma(x, y, a1, a2)
-          addChroma(nx, ny, -a1, -a2)
-          idx[m] = kn
-          idx[bestN] = k
+          // Toggles
+          for (let j = 0; j < K; j++) {
+            if (j === k) continue
+            const pj = j * 3
+            const a0 = P[pj] - P[pk], a1 = P[pj + 1] - P[pk + 1], a2 = P[pj + 2] - P[pk + 2]
+            const dE = q0[0] * a0 * a0 + q0[1] * a1 * a1 + q0[2] * a2 * a2
+              + 2 * (a0 * c0 + a1 * c1 + a2 * c2)
+            if (dE < bestDE) { bestDE = dE; bestKind = 1; bestJ = j }
+          }
+
+          // Swaps with differing 8-neighbours
+          for (let d = 0; d < 8; d++) {
+            const nx = x + NEIGHBOURS[d][0], ny = y + NEIGHBOURS[d][1]
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
+            const n = ny * w + nx
+            const kn = idx[n]
+            if (kn === k) continue
+            const pn = kn * 3
+            const a0 = P[pn] - P[pk], a1 = P[pn + 1] - P[pk + 1], a2 = P[pn + 2] - P[pk + 2]
+            const dE =
+              2 * a0 * a0 * swapConst[0][d] + 2 * a0 * (c0 - cpe[n * 3]) +
+              2 * a1 * a1 * swapConst[1][d] + 2 * a1 * (c1 - cpe[n * 3 + 1]) +
+              2 * a2 * a2 * swapConst[2][d] + 2 * a2 * (c2 - cpe[n * 3 + 2])
+            if (dE < bestDE) { bestDE = dE; bestKind = 2; bestN = n; bestDir = d }
+          }
+
+          if (bestKind === 0) continue
+          accepted++
+          E += bestDE
+
+          if (bestKind === 1) {
+            const pj = bestJ * 3
+            addLum(x, y, P[pj] - P[pk])
+            addChroma(x, y, P[pj + 1] - P[pk + 1], P[pj + 2] - P[pk + 2])
+            idx[m] = bestJ
+          } else {
+            const kn = idx[bestN]
+            const pn = kn * 3
+            const nx = x + NEIGHBOURS[bestDir][0], ny = y + NEIGHBOURS[bestDir][1]
+            const a0 = P[pn] - P[pk], a1 = P[pn + 1] - P[pk + 1], a2 = P[pn + 2] - P[pk + 2]
+            addLum(x, y, a0)
+            addLum(nx, ny, -a0)
+            addChroma(x, y, a1, a2)
+            addChroma(nx, ny, -a1, -a2)
+            idx[m] = kn
+            idx[bestN] = k
+          }
         }
       }
+      acceptedPerPass.push(accepted)
+      onPass?.(pass + 1, accepted, E, idx)
+      if (accepted === 0) break
     }
-    acceptedPerPass.push(accepted)
-    params.onPass?.(pass + 1, accepted, E, idx)
-    if (accepted === 0) break
-  }
 
-  // Recompute E from scratch rather than trusting the running sum (also catches drift bugs)
-  const finalE = totalError(buildErr(), models, w, h)
+    // Recompute E from scratch rather than trusting the running sum (also catches drift bugs).
+    // A strip can't: its slab doesn't hold the whole image (dbsRefineStrips does it at the end).
+    const finalE = rows ? E : totalError(buildErr(), models, w, h)
+    cpe = NO_FLOATS
 
-  return {
-    idx,
-    stats: {
-      passes: acceptedPerPass.length,
-      acceptedPerPass,
-      initialE,
-      finalE,
-      sigmaLum,
-      sigmaChroma,
-      ms: performance.now() - t0,
-    },
+    return {
+      idx,
+      energy: initialE,
+      deltaE: E - initialE,
+      stats: {
+        passes: acceptedPerPass.length,
+        acceptedPerPass,
+        initialE,
+        finalE,
+        sigmaLum,
+        sigmaChroma,
+        ms: performance.now() - t0,
+      },
+    }
   }
 }
 
@@ -328,15 +400,9 @@ export function buildMixingLut(palette: Palette): Float64Array {
 }
 const D65_X = 0.95047, D65_Z = 1.08883
 
-function dbsRefineMixing(target: ImageData, initIdx: Uint8Array, palette: Palette, params: DbsParams): { idx: Uint8Array; stats: DbsStats } {
-  const t0 = performance.now()
-  const w = target.width, h = target.height, N = w * h
+function makeMixingEngine(palette: Palette, params: EngineParams, w: number): Engine {
   const K = palette.colors.length
-  const idx = new Uint8Array(initIdx)
   const lut = buildMixingLut(palette)
-
-  const g = new Float64Array(N * 3)
-  for (let i = 0; i < N; i++) toYyCxCz(target.data[i * 4], target.data[i * 4 + 1], target.data[i * 4 + 2], g, i * 3)
 
   const sigmaLum = eyeSigmaPx(ALPHA_LUM, params.viewingDistanceCm, params.ppi)
   const sigmaChroma = eyeSigmaPx(ALPHA_CHROMA, params.viewingDistanceCm, params.ppi)
@@ -348,6 +414,11 @@ function dbsRefineMixing(target: ImageData, initIdx: Uint8Array, palette: Palett
     return Math.abs(dx) > radius || Math.abs(dy) > radius ? 0 : q[radius + dx] * q[radius + dy]
   }
 
+  // The image being refined (assigned by run)
+  let h = 0
+  let idx = new Uint8Array(0)
+  let eff = NO_FLOATS, cpe = NO_FLOATS
+
   // lut offset of pixel (x, y) under the current idx
   const codeAt = (x: number, y: number): number => {
     const p = y * w + x, a = idx[p]
@@ -355,29 +426,6 @@ function dbsRefineMixing(target: ImageData, initIdx: Uint8Array, palette: Palett
     const l = x > 0 ? idx[p - 1] : a, r = x < w - 1 ? idx[p + 1] : a
     return ((((a * K + u) * K + d) * K + l) * K + r) * 3
   }
-
-  const eff = new Float64Array(N * 3)
-  const effectiveAll = (): void => {
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const o = codeAt(x, y), p = (y * w + x) * 3
-      eff[p] = lut[o]; eff[p + 1] = lut[o + 1]; eff[p + 2] = lut[o + 2]
-    }
-  }
-  const errorsFromEff = (): Float64Array[] => {
-    const errs = [new Float64Array(N), new Float64Array(N), new Float64Array(N)]
-    for (let i = 0; i < N; i++) for (let ch = 0; ch < 3; ch++) errs[ch][i] = eff[i * 3 + ch] - g[i * 3 + ch]
-    return errs
-  }
-  effectiveAll()
-  const errs = errorsFromEff()
-  const cpe = new Float64Array(N * 3)
-  let E = 0
-  for (let ch = 0; ch < 3; ch++) {
-    const c = correlate(errs[ch], w, h, models[ch].q, models[ch].radius)
-    const e = errs[ch]
-    for (let i = 0; i < N; i++) { cpe[i * 3 + ch] = c[i]; E += e[i] * c[i] }
-  }
-  const initialE = E
 
   const qL = lum.q, rL = lum.radius, qC = chroma.q, rC = chroma.radius
   const addLum = (mx: number, my: number, a: number) => {
@@ -464,61 +512,245 @@ function dbsRefineMixing(target: ImageData, initIdx: Uint8Array, palette: Palett
     }
   }
 
-  const acceptedPerPass: number[] = []
   const EPS = 1e-9
-  for (let pass = 0; pass < params.maxPasses; pass++) {
-    let accepted = 0
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const m = y * w + x
-        const k = idx[m]
-        let bestDE = -EPS, bestKind = 0, bestJ = 0, bestD = 0
-        for (let j = 0; j < K; j++) {
-          if (j === k) continue
-          idx[m] = j
-          const dE = trialDE(toggleGeom, x, y)
-          if (dE < bestDE) { bestDE = dE; bestKind = 1; bestJ = j }
-        }
-        idx[m] = k
-        for (let d = 0; d < 8; d++) {
-          const nx = x + NEIGHBOURS[d][0], ny = y + NEIGHBOURS[d][1]
-          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
-          const n = ny * w + nx, kn = idx[n]
-          if (kn === k) continue
-          idx[m] = kn; idx[n] = k
-          const dE = trialDE(swapGeoms[d], x, y)
-          idx[m] = k; idx[n] = kn
-          if (dE < bestDE) { bestDE = dE; bestKind = 2; bestD = d }
-        }
-        if (bestKind === 0) continue
-        accepted++
-        E += bestDE
-        if (bestKind === 1) {
-          idx[m] = bestJ
-          trialDE(toggleGeom, x, y); commit(toggleGeom)
-        } else {
-          const n = (y + NEIGHBOURS[bestD][1]) * w + x + NEIGHBOURS[bestD][0], kn = idx[n]
-          idx[m] = kn; idx[n] = k
-          trialDE(swapGeoms[bestD], x, y); commit(swapGeoms[bestD])
+
+  return function run(target, initIdx, maxPasses, rows, onPass) {
+    const t0 = performance.now()
+    h = target.height
+    const N = w * h
+    idx = new Uint8Array(initIdx)
+
+    const g = new Float64Array(N * 3)
+    for (let i = 0; i < N; i++) toYyCxCz(target.data[i * 4], target.data[i * 4 + 1], target.data[i * 4 + 2], g, i * 3)
+
+    eff = new Float64Array(N * 3)
+    const effectiveAll = (): void => {
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const o = codeAt(x, y), p = (y * w + x) * 3
+        eff[p] = lut[o]; eff[p + 1] = lut[o + 1]; eff[p + 2] = lut[o + 2]
+      }
+    }
+    const errorsFromEff = (): Float64Array[] => {
+      const errs = [new Float64Array(N), new Float64Array(N), new Float64Array(N)]
+      for (let i = 0; i < N; i++) for (let ch = 0; ch < 3; ch++) errs[ch][i] = eff[i * 3 + ch] - g[i * 3 + ch]
+      return errs
+    }
+    effectiveAll()
+    const errs = errorsFromEff()
+    const ya = rows ? rows.y0 : 0, yb = rows ? rows.y1 : h
+    const ca = Math.max(0, ya - READ_MARGIN), cb = Math.min(h, yb + READ_MARGIN)
+    cpe = new Float64Array(N * 3)
+    let E = 0
+    for (let ch = 0; ch < 3; ch++) {
+      const c = correlate(errs[ch], w, h, models[ch].q, models[ch].radius, ca, cb)
+      const e = errs[ch]
+      for (let i = ca * w; i < cb * w; i++) cpe[i * 3 + ch] = c[i]
+      for (let i = ya * w; i < yb * w; i++) E += e[i] * c[i]
+    }
+    const initialE = E
+
+    const acceptedPerPass: number[] = []
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let accepted = 0
+      for (let y = ya; y < yb; y++) {
+        for (let x = 0; x < w; x++) {
+          const m = y * w + x
+          const k = idx[m]
+          let bestDE = -EPS, bestKind = 0, bestJ = 0, bestD = 0
+          for (let j = 0; j < K; j++) {
+            if (j === k) continue
+            idx[m] = j
+            const dE = trialDE(toggleGeom, x, y)
+            if (dE < bestDE) { bestDE = dE; bestKind = 1; bestJ = j }
+          }
+          idx[m] = k
+          for (let d = 0; d < 8; d++) {
+            const nx = x + NEIGHBOURS[d][0], ny = y + NEIGHBOURS[d][1]
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
+            const n = ny * w + nx, kn = idx[n]
+            if (kn === k) continue
+            idx[m] = kn; idx[n] = k
+            const dE = trialDE(swapGeoms[d], x, y)
+            idx[m] = k; idx[n] = kn
+            if (dE < bestDE) { bestDE = dE; bestKind = 2; bestD = d }
+          }
+          if (bestKind === 0) continue
+          accepted++
+          E += bestDE
+          if (bestKind === 1) {
+            idx[m] = bestJ
+            trialDE(toggleGeom, x, y); commit(toggleGeom)
+          } else {
+            const n = (y + NEIGHBOURS[bestD][1]) * w + x + NEIGHBOURS[bestD][0], kn = idx[n]
+            idx[m] = kn; idx[n] = k
+            trialDE(swapGeoms[bestD], x, y); commit(swapGeoms[bestD])
+          }
         }
       }
+      acceptedPerPass.push(accepted)
+      onPass?.(pass + 1, accepted, E, idx)
+      if (accepted === 0) break
+    }
+
+    // Recompute E from scratch (also catches drift in the incremental bookkeeping); a strip can't, see makeLinearEngine
+    let finalE = E
+    if (!rows) { effectiveAll(); finalE = totalError(errorsFromEff(), models, w, h) }
+    const result = idx
+    idx = new Uint8Array(0); eff = cpe = NO_FLOATS
+    return {
+      idx: result,
+      energy: initialE,
+      deltaE: E - initialE,
+      stats: { passes: acceptedPerPass.length, acceptedPerPass, initialE, finalE, sigmaLum, sigmaChroma, ms: performance.now() - t0, mixing: true },
+    }
+  }
+}
+
+// --- Strips: the same search, split so that several workers can run it at once ---
+// The image is cut into horizontal strips, and a pass visits the even strips first, then the odd ones. An
+// accepted change only alters c_pe within the eye model's reach (the chroma kernel's radius, plus a few rows
+// for swaps and the mixing model's neighbours), and every strip is taller than that reach. So two strips of
+// the same phase can't affect each other's trials: they can run at the same time, in any order, and every
+// trial's ΔE is still exact. Each strip runs as a self-contained job on a slab: its rows plus a halo that is
+// large enough to compute c_pe exactly on the rows its trials read.
+//
+// The layout depends only on the image height and the viewing geometry, never on how many workers there are,
+// so the result is the same on every machine (and the same as dbsRefineStrips, which runs the jobs one by one).
+// It is not the same as dbsRefine's: the visiting order differs (raster over the image vs. even strips, then
+// odd), and DBS is order-dependent.
+
+export interface DbsStrip { y0: number; y1: number }
+export interface DbsPlan {
+  strips: DbsStrip[]
+  /** Rows of context a job needs above and below its strip. */
+  halo: number
+}
+
+const MIN_STRIP_ROWS = 64
+
+export function dbsPlan(height: number, params: Pick<DbsParams, 'viewingDistanceCm' | 'ppi'>): DbsPlan {
+  // The widest kernel is the chroma autocorrelation (same radius rule as gaussianAutocorr).
+  const reach = 2 * Math.max(1, Math.ceil(3 * eyeSigmaPx(ALPHA_CHROMA, params.viewingDistanceCm, params.ppi)))
+  // Trials read c_pe up to READ_MARGIN rows outside the strip; that needs the error within `reach` of those
+  // rows, and with the mixing model the error of a row needs the inks one row further. One row to spare.
+  const halo = reach + READ_MARGIN + 2
+  // Same-phase strips are a whole strip apart, so any height ≥ halo keeps them independent. Taller strips
+  // spend less of each job on its halo.
+  const minRows = Math.max(MIN_STRIP_ROWS, 3 * halo)
+  const count = Math.max(1, Math.floor(height / minRows))
+  const strips: DbsStrip[] = []
+  for (let i = 0; i < count; i++) strips.push({ y0: Math.round(i * height / count), y1: Math.round((i + 1) * height / count) })
+  return { strips, halo }
+}
+
+/** Strip indices per phase: strips of one phase are independent of each other. */
+export function dbsPhases(plan: DbsPlan): number[][] {
+  const even: number[] = [], odd: number[] = []
+  plan.strips.forEach((_, i) => (i % 2 ? odd : even).push(i))
+  return odd.length ? [even, odd] : [even]
+}
+
+export type DbsStripParams = Pick<DbsParams, 'viewingDistanceCm' | 'ppi' | 'useMixing'>
+
+/** One strip's work, self-contained so it can be posted to a worker. Rows are relative to the slab. */
+export interface DbsStripJob {
+  rgba: Uint8ClampedArray
+  idx: Uint8Array
+  width: number
+  height: number
+  y0: number
+  y1: number
+  palette: Palette
+  params: DbsStripParams
+  /** false = only measure the strip's share of E. */
+  search: boolean
+}
+
+export interface DbsStripResult {
+  /** The slab's indices after the search. */
+  idx: Uint8Array
+  accepted: number
+  deltaE: number
+  /** The strip's share of E before the search. */
+  energy: number
+}
+
+const slabTop = (plan: DbsPlan, i: number): number => Math.max(0, plan.strips[i].y0 - plan.halo)
+
+export function dbsCutStrip(target: DbsImage, idx: Uint8Array, plan: DbsPlan, i: number,
+  palette: Palette, params: DbsStripParams, search: boolean): DbsStripJob {
+  const w = target.width, { y0, y1 } = plan.strips[i]
+  const top = slabTop(plan, i), bottom = Math.min(target.height, y1 + plan.halo)
+  return {
+    rgba: target.data.slice(top * w * 4, bottom * w * 4),
+    idx: idx.slice(top * w, bottom * w),
+    width: w, height: bottom - top, y0: y0 - top, y1: y1 - top,
+    palette, params: { viewingDistanceCm: params.viewingDistanceCm, ppi: params.ppi, useMixing: params.useMixing }, search,
+  }
+}
+
+// The engine for the jobs this thread is running: a refine's jobs all share palette, geometry and width.
+let stripEngine: { key: string; run: Engine } | null = null
+
+export function dbsRunStrip(job: DbsStripJob): DbsStripResult {
+  const { viewingDistanceCm, ppi, useMixing } = job.params
+  const key = JSON.stringify([job.width, viewingDistanceCm, ppi, !!useMixing, job.palette.colors.map(c => c.measured), job.palette.mixing])
+  if (stripEngine?.key !== key) stripEngine = { key, run: makeEngine(job.palette, job.params, job.width) }
+  const r = stripEngine.run({ data: job.rgba, width: job.width, height: job.height }, job.idx, job.search ? 1 : 0, { y0: job.y0, y1: job.y1 })
+  return { idx: r.idx, accepted: r.stats.acceptedPerPass[0] ?? 0, deltaE: r.deltaE, energy: r.energy }
+}
+
+/** Copy a finished strip back: its own rows and one row either side (a swap partner can be just outside). */
+export function dbsMergeStrip(idx: Uint8Array, width: number, height: number, plan: DbsPlan, i: number, result: DbsStripResult): void {
+  const top = slabTop(plan, i)
+  const a = Math.max(0, plan.strips[i].y0 - 1), b = Math.min(height, plan.strips[i].y1 + 1)
+  idx.set(result.idx.subarray((a - top) * width, (b - top) * width), a * width)
+}
+
+/**
+ * The strip search, run one job at a time on this thread. Same result as the worker pool
+ * (dbs-pool.ts), which runs each phase's jobs in parallel; used by the benchmark and scripts.
+ */
+export function dbsRefineStrips(target: DbsImage, initIdx: Uint8Array, palette: Palette, params: DbsParams): { idx: Uint8Array; stats: DbsStats } {
+  const t0 = performance.now()
+  const w = target.width, h = target.height
+  const idx = new Uint8Array(initIdx)
+  const plan = dbsPlan(h, params), phases = dbsPhases(plan)
+  const run = (i: number, search: boolean) => dbsRunStrip(dbsCutStrip(target, idx, plan, i, palette, params, search))
+  const measure = () => plan.strips.reduce((sum, _, i) => sum + run(i, false).energy, 0)
+
+  const initialE = measure()
+  let E = initialE
+  const acceptedPerPass: number[] = []
+  for (let pass = 0; pass < params.maxPasses; pass++) {
+    let accepted = 0
+    for (const phase of phases) for (const i of phase) {
+      const r = run(i, true)
+      dbsMergeStrip(idx, w, h, plan, i, r)
+      accepted += r.accepted
+      E += r.deltaE
     }
     acceptedPerPass.push(accepted)
     params.onPass?.(pass + 1, accepted, E, idx)
     if (accepted === 0) break
   }
+  return { idx, stats: dbsStripStats(params, palette, plan, acceptedPerPass, initialE, measure(), performance.now() - t0) }
+}
 
-  // Recompute E from scratch (also catches drift in the incremental bookkeeping)
-  effectiveAll()
-  const finalE = totalError(errorsFromEff(), models, w, h)
-  return {
-    idx,
-    stats: { passes: acceptedPerPass.length, acceptedPerPass, initialE, finalE, sigmaLum, sigmaChroma, ms: performance.now() - t0, mixing: true },
+export function dbsStripStats(params: DbsParams, palette: Palette, plan: DbsPlan, acceptedPerPass: number[],
+  initialE: number, finalE: number, ms: number): DbsStats {
+  const stats: DbsStats = {
+    passes: acceptedPerPass.length, acceptedPerPass, initialE, finalE,
+    sigmaLum: eyeSigmaPx(ALPHA_LUM, params.viewingDistanceCm, params.ppi),
+    sigmaChroma: eyeSigmaPx(ALPHA_CHROMA, params.viewingDistanceCm, params.ppi),
+    ms, strips: plan.strips.length,
   }
+  if (params.useMixing && palette.mixing) stats.mixing = true
+  return stats
 }
 
 /** Map each pixel of a measured-colour dithered image back to its palette index. */
-export function indicesFromMeasured(img: ImageData, palette: Palette): Uint8Array {
+export function indicesFromMeasured(img: DbsImage, palette: Palette): Uint8Array {
   const map = new Map<number, number>()
   palette.colors.forEach((c, i) => map.set((c.measured[0] << 16) | (c.measured[1] << 8) | c.measured[2], i))
   const N = img.width * img.height
