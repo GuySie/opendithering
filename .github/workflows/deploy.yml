@@ -1,8 +1,13 @@
 name: Deploy to GitHub Pages
 
+# One site, two builds: `main` at the root (what everyone uses) and the
+# `preview` branch under /preview/ (work in progress, for testing before it
+# is merged into main). A push to either branch rebuilds both, so deploying
+# one never removes the other.
+
 on:
   push:
-    branches: [main]
+    branches: [main, preview]
   workflow_dispatch:
 
 permissions:
@@ -22,21 +27,59 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: site-main
+
+      - name: Check out preview (if the branch exists)
+        id: preview
+        run: |
+          if git ls-remote --exit-code --heads "https://github.com/${{ github.repository }}" preview >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.preview.outputs.exists == 'true'
+        with:
+          ref: preview
+          path: site-preview
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: site-*/package-lock.json
 
-      - run: npm ci
+      - name: Build main
+        working-directory: site-main
+        run: npm ci && npm run build
 
-      - run: npm run build
+      - name: Build preview
+        if: steps.preview.outputs.exists == 'true'
+        working-directory: site-preview
+        run: |
+          # Mark the preview build: keep it out of search engines and show a banner.
+          sha=$(git rev-parse --short HEAD)
+          sed -i \
+            -e 's|<title>OpenDithering</title>|<title>OpenDithering (preview)</title>\n  <meta name="robots" content="noindex" />|' \
+            -e "s|<body>|<body>\n  <div style=\"background:#b45309;color:#fff;text-align:center;padding:4px 8px;font:13px system-ui,sans-serif\">Preview build ($sha): work in progress, not the released app. <a href=\"../\" style=\"color:#fff\">Go to the released version</a></div>|" \
+            index.html
+          npm ci && npm run build
+
+      - name: Assemble site
+        run: |
+          mkdir -p site
+          cp -R site-main/dist/. site/
+          if [ -d site-preview/dist ]; then
+            rm -rf site/preview
+            cp -R site-preview/dist site/preview
+          fi
 
       - uses: actions/configure-pages@v4
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: dist
+          path: site
 
       - id: deployment
         uses: actions/deploy-pages@v4
