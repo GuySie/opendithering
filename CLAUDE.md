@@ -2,6 +2,10 @@
 
 A static web app that dithers images for e-paper displays. Runs entirely in the browser (Canvas API, no server). Deployable to GitHub Pages.
 
+## Maintainer sessions: read the handover first
+
+Guy's Claude sessions keep their handover (current state, open decisions, next steps) and private working data (test images, raw panel measurements, research notes) in the private repo `GuySie/opendithering-data`. **At the start of every session, before other work:** if `../opendithering-data` isn't checked out next to this repo, attach it (`add_repo` with owner `GuySie`, repo `opendithering-data`, and clone it there), then read its `HANDOVER.md` and `CLAUDE.md`, and link its folders into this checkout (`for d in "test images" reference reports research_notes; do [ -e "$d" ] || ln -s "../opendithering-data/$d" "$d"; done`). Update `HANDOVER.md` before the session ends. Without access to that repo (anyone else), skip this section.
+
 ## Commands
 
 ```bash
