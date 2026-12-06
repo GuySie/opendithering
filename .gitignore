@@ -1,9 +1,13 @@
 node_modules/
-reference/
+# Private working data, linked in from the private opendithering-data repo.
+# No trailing slash: the patterns must also match symlinks.
+/reference
+/reports
+/research_notes
 dist/
 
 # Local test images (other artists' work: do not commit)
-test images/
+/test images
 
 # Python bytecode from the uv scripts
 __pycache__/
