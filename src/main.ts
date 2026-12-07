@@ -10,7 +10,8 @@ import { buildTuneReference, imageStats, loss as colorTuneLoss } from './process
 import { evaluateHueBands, BAND_NAMES } from './processing/huetune'
 import { indicesFromMeasured, measuredFromIndices } from './dithering/dbs'
 import type { DbsStats } from './dithering/dbs'
-import type { DbsJob } from './dithering/dbs.worker'
+import { dbsRefinePool, DbsCancelled } from './dithering/dbs-pool'
+import type { DbsPoolRun } from './dithering/dbs-pool'
 import type { Palette } from './types'
 import { isSupported as bleIsSupported, requestDevice as bleRequestDevice, connectDevice as bleConnect, reconnectDevice as bleReconnect, encodeImage as bleEncode, sendImage as bleSend, checkCompatibility as bleCheckCompatibility, fastUploadHint as bleFastUploadHint, describeDevice as bleDescribeDevice, type OdDeviceInfo, type OdConnection } from './ble/opendisplay'
 import type { OdLink } from './ble/opendisplay-link'
@@ -49,7 +50,7 @@ let mixingDistanceApplied = false
 let dbsLiftTolerance = HIGHLIGHT_TINT_TOLERANCE // OKLab chroma at which the lift has faded out
 const DBS_DEFAULT_PASSES = 10
 let dbsMaxPasses = DBS_DEFAULT_PASSES // 1–30, upper bound on DBS passes (stops earlier if a pass changes nothing)
-let dbsWorker: Worker | null = null
+let dbsRun: DbsPoolRun | null = null // the running refine (a pool of workers), if any
 let activePreset: Exclude<PresetName, 'custom'> = 'balanced'
 let bleProtocol: 'opendisplay' | 'gicisky' = 'opendisplay'
 type BleState =
@@ -1462,29 +1463,35 @@ function invalidateAll() {
 function cancelRefine() {
   settleRefine?.('cancelled'); settleRefine = null
   refineProgress = null; updateRefineOverlay()
-  if (!dbsWorker) return
-  dbsWorker.terminate() // the search is synchronous inside the worker, so terminate is the only cancel
-  dbsWorker = null
+  if (!dbsRun) return
+  dbsRun.cancel() // terminates the workers: a strip job is synchronous, so that is the only way to stop one
+  dbsRun = null
   refreshDitheredView() // drop the live per-pass preview
   updateRefineButton()
 }
 
 function updateRefineButton() {
-  if (dbsWorker) return // label is driven by progress messages while running
+  if (dbsRun) return // label is driven by progress messages while running
   const img = images.find(i => i.id === activeId)
   btnRefineDbs.disabled = !img?.dithered || !img.target
   btnRefineDbs.textContent = img?.refined ? '✓ Refined (DBS)' : 'Refine (DBS)'
 }
 
 btnRefineDbs.addEventListener('click', () => {
-  if (dbsWorker) { cancelRefine(); return }
+  if (dbsRun) { cancelRefine(); return }
   void startRefine(dbsMaxPasses)
 })
+
+/** Workers for a refine: every core on small machines, otherwise all but one (kept for the page). */
+function dbsWorkerCount(): number {
+  const cores = navigator.hardwareConcurrency || 4
+  return Math.max(1, Math.min(16, cores > 4 ? cores - 1 : cores))
+}
 
 type RefineOutcome = 'done' | 'cancelled' | 'failed' | 'unavailable'
 let settleRefine: ((outcome: RefineOutcome) => void) | null = null
 // Progress of the running refine, for the overlay on the dithered preview
-let refineProgress: { imageId: string; pass: number; maxPasses: number } | null = null
+let refineProgress: { imageId: string; pass: number; maxPasses: number; fraction: number } | null = null
 
 /** Show the refine overlay only while the image on screen is the one being refined. */
 function updateRefineOverlay() {
@@ -1494,16 +1501,16 @@ function updateRefineOverlay() {
   el<HTMLDivElement>('refineOverlayText').textContent = p.pass === 0
     ? 'Refining with DBS…'
     : `Refining with DBS… pass ${p.pass}/${p.maxPasses}`
-  el<HTMLDivElement>('refineProgressFill').style.width = `${(100 * p.pass) / p.maxPasses}%`
+  el<HTMLDivElement>('refineProgressFill').style.width = `${100 * p.fraction}%`
 }
 
 /** Run DBS refine on the active image. Resolves when it finishes, is cancelled, or fails. */
 function startRefine(maxPasses: number): Promise<RefineOutcome> {
   const img = images.find(i => i.id === activeId)
-  if (dbsWorker || !img?.dithered || !img.target) return Promise.resolve('unavailable')
+  if (dbsRun || !img?.dithered || !img.target) return Promise.resolve('unavailable')
   const outcome = new Promise<RefineOutcome>(resolve => { settleRefine = resolve })
   const settle = (o: RefineOutcome) => { settleRefine?.(o); settleRefine = null; refineProgress = null; updateRefineOverlay() }
-  refineProgress = { imageId: img.id, pass: 0, maxPasses }
+  refineProgress = { imageId: img.id, pass: 0, maxPasses, fraction: 0 }
   updateRefineOverlay()
 
   const palette = getPaletteVariant(paletteGroupId, calibrationVariantId)
@@ -1515,27 +1522,32 @@ function startRefine(maxPasses: number): Promise<RefineOutcome> {
     settings.compressDynamicRange && settings.drcMode === 'whitepoint')
   const initIdx = indicesFromMeasured(before, palette)
 
-  const worker = new Worker(new URL('./dithering/dbs.worker.ts', import.meta.url), { type: 'module' })
-  dbsWorker = worker
-  btnRefineDbs.textContent = 'Refining… (click to cancel)'
-
-  worker.onmessage = (e: MessageEvent) => {
-    if (worker !== dbsWorker) return // cancelled
-    const msg = e.data
-    if (msg.type === 'pass') {
-      btnRefineDbs.textContent = `Refining… pass ${msg.pass}/${maxPasses} (cancel)`
-      if (refineProgress) { refineProgress.pass = msg.pass; updateRefineOverlay() }
+  const run = dbsRefinePool(dbsTarget, initIdx, palette, {
+    viewingDistanceCm: dbsViewingDistanceCm, ppi: dbsPpi, maxPasses, useMixing: dbsUseMixing,
+    onPass: (pass, _accepted, _E, idx) => {
+      if (run !== dbsRun) return // cancelled
+      btnRefineDbs.textContent = `Refining… pass ${pass}/${maxPasses} (cancel)`
+      if (refineProgress) { refineProgress.pass = pass; updateRefineOverlay() }
       // Live preview of the result so far; img.dithered stays the pre-refine result until done
       if (img.id === activeId) {
-        const partial = measuredFromIndices(msg.idx as Uint8Array, target.width, target.height, palette)
+        const partial = measuredFromIndices(idx, target.width, target.height, palette)
         showDithered(showIdealPreview ? swapToIdeal(partial, palette) : partial)
       }
-      return
-    }
-    worker.terminate()
-    dbsWorker = null
-    const stats = msg.stats as DbsStats
-    const measured = measuredFromIndices(msg.idx as Uint8Array, target.width, target.height, palette)
+    },
+  }, {
+    spawn: () => new Worker(new URL('./dithering/dbs.worker.ts', import.meta.url), { type: 'module' }),
+    workers: dbsWorkerCount(),
+    onProgress: fraction => {
+      if (run === dbsRun && refineProgress) { refineProgress.fraction = fraction; updateRefineOverlay() }
+    },
+  })
+  dbsRun = run
+  btnRefineDbs.textContent = 'Refining… (click to cancel)'
+
+  run.result.then(({ idx, stats }) => {
+    if (run !== dbsRun) return // cancelled
+    dbsRun = null
+    const measured = measuredFromIndices(idx, target.width, target.height, palette)
     img.dithered = measured
     img.ideal = swapToIdeal(measured, palette)
     img.refined = true
@@ -1547,22 +1559,14 @@ function startRefine(maxPasses: number): Promise<RefineOutcome> {
     updateExportButtons()
     updateRefineButton()
     settle('done')
-  }
-  worker.onerror = (e: ErrorEvent) => {
-    console.error('DBS refine failed', e.message)
+  }, (err: unknown) => {
+    if (err instanceof DbsCancelled || run !== dbsRun) return
+    console.error('DBS refine failed', err)
     settle('failed')
     cancelRefine()
     btnRefineDbs.textContent = '✗ Refine failed'
     setTimeout(updateRefineButton, 2500)
-  }
-
-  const job: DbsJob = {
-    target: dbsTarget,
-    initIdx,
-    palette,
-    params: { viewingDistanceCm: dbsViewingDistanceCm, ppi: dbsPpi, maxPasses, useMixing: dbsUseMixing },
-  }
-  worker.postMessage(job, [initIdx.buffer])
+  })
   return outcome
 }
 
@@ -1606,7 +1610,8 @@ async function showDbsDebug(img: ImageFile, before: ImageData, after: ImageData,
   const reduction = (1 - stats.finalE / stats.initialE) * 100
   el<HTMLSpanElement>('dbgDbsSummary').textContent =
     `${stats.passes} pass${stats.passes !== 1 ? 'es' : ''} · perceived error −${reduction.toFixed(1)}% · ` +
-    `${(stats.ms / 1000).toFixed(1)} s · σ ${stats.sigmaLum.toFixed(2)}/${stats.sigmaChroma.toFixed(2)} px`
+    `${(stats.ms / 1000).toFixed(1)} s` + (stats.workers ? ` on ${stats.workers} worker${stats.workers !== 1 ? 's' : ''}` : '') +
+    ` · σ ${stats.sigmaLum.toFixed(2)}/${stats.sigmaChroma.toFixed(2)} px`
 
   const bandColors = ['#e74c3c', '#f0c040', '#2ecc71', '#1abc9c', '#3498db', '#9b59b6']
   const bandRows = BAND_NAMES.map((name, i) => {

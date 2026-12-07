@@ -1,31 +1,13 @@
-// Web Worker wrapper around dbsRefine(). The search is synchronous, so the worker can't
-// process a cancel message mid-run — the main thread cancels by terminate()-ing the worker.
-//
-// In:  { target: ImageData, initIdx: Uint8Array, palette: Palette, params: { viewingDistanceCm, ppi, maxPasses } }
-// Out: { type: 'pass', pass, accepted, E, idx } after each pass (a copy of the indices so far,
-//      for the live preview), then { type: 'done', idx, stats }
+// Web Worker that runs DBS strip jobs for the pool in dbs-pool.ts: one request in, one reply out.
+// A job is synchronous, so the worker can't process a cancel message mid-run — the pool cancels
+// by terminate()-ing its workers.
 
-import { dbsRefine } from './dbs'
-import type { DbsParams } from './dbs'
-import type { Palette } from '../types'
-
-export interface DbsJob {
-  target: ImageData
-  initIdx: Uint8Array
-  palette: Palette
-  params: Omit<DbsParams, 'onPass'>
-}
+import { dbsRunStrip } from './dbs'
+import type { DbsWorkerRequest, DbsWorkerReply } from './dbs-pool'
 
 const ctx = self as unknown as Worker
 
-ctx.onmessage = (e: MessageEvent<DbsJob>) => {
-  const { target, initIdx, palette, params } = e.data
-  const { idx, stats } = dbsRefine(target, initIdx, palette, {
-    ...params,
-    onPass: (pass, accepted, E, idx) => {
-      const snapshot = idx.slice()
-      ctx.postMessage({ type: 'pass', pass, accepted, E, idx: snapshot }, [snapshot.buffer])
-    },
-  })
-  ctx.postMessage({ type: 'done', idx, stats }, [idx.buffer])
+ctx.onmessage = (e: MessageEvent<DbsWorkerRequest>) => {
+  const reply: DbsWorkerReply = { id: e.data.id, result: dbsRunStrip(e.data.job) }
+  ctx.postMessage(reply, [reply.result.idx.buffer])
 }

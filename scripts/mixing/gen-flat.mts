@@ -19,7 +19,7 @@ for (let i = 0; i < W * H; i++) img.data.set([+r, +g, +b, 255], i * 4)
 applyAdjustments(img, pal, PRE_DBS_PRESET)
 const target = [img.data[0], img.data[1], img.data[2]]
 const d = ditherStep(img, pal, PRE_DBS_PRESET)
-const res = dbs.dbsRefine(img, dbs.indicesFromMeasured(d, pal), pal, { viewingDistanceCm: 40, ppi: Math.hypot(W, H) / 7.09, maxPasses: 10, useMixing: process.env.MIXING === '1' })
+const res = dbs.dbsRefineStrips(img, dbs.indicesFromMeasured(d, pal), pal, { viewingDistanceCm: 40, ppi: Math.hypot(W, H) / 7.09, maxPasses: 10, useMixing: process.env.MIXING === '1' })
 const o = new PNG({ width: W, height: H })
 for (let i = 0; i < W * H; i++) { const c = pal.colors[res.idx[i]].ideal; o.data[i * 4] = c[0]; o.data[i * 4 + 1] = c[1]; o.data[i * 4 + 2] = c[2]; o.data[i * 4 + 3] = 255 }
 writeFileSync(OUT + '/' + name + '.png', PNG.sync.write(o))
