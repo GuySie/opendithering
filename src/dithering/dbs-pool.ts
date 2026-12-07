@@ -1,12 +1,14 @@
-// Runs the DBS strip search (see "Strips" in dbs.ts) on a pool of workers: each phase's strips are
-// independent, so they are handed out to whichever worker is free. The result is the same as
-// dbsRefineStrips() whatever the number of workers.
+// Runs the DBS strip search (see "Strips" in dbs.ts) on a pool of workers. A strip's job in a pass
+// can start as soon as the strip above has finished that pass and the strip below the pass before,
+// so several passes move down the image at the same time, a few strips apart. Every job then sees
+// exactly what it would see in dbsRefineStrips(), so the result is the same whatever the number
+// of workers.
 //
 // No DOM or Worker constructor in here: the caller supplies spawn(), so the same code runs on Web
 // Workers in the app and on worker_threads in Node scripts.
 
 import type { Palette } from '../types'
-import { dbsPlan, dbsPhases, dbsCutStrip, dbsMergeStrip, dbsStripStats } from './dbs'
+import { dbsPlan, dbsCutStrip, dbsMergeStrip, dbsStripStats } from './dbs'
 import type { DbsImage, DbsParams, DbsStats, DbsStripJob, DbsStripResult } from './dbs'
 
 /** What the pool needs from a worker: a Web Worker fits as is. */
@@ -26,7 +28,7 @@ export interface DbsWorkerReply { id: number; result: DbsStripResult }
 
 export interface DbsPoolOptions {
   spawn: () => DbsWorkerLike
-  /** Upper limit on workers; fewer are started when a phase has fewer strips. */
+  /** Upper limit on workers; fewer are started when the image has too few strips to keep them busy. */
   workers: number
   /** Fraction of the whole run that is done (0–1), after every finished strip. */
   onProgress?: (fraction: number) => void
@@ -46,8 +48,9 @@ export function dbsRefinePool(target: DbsImage, initIdx: Uint8Array, palette: Pa
   const t0 = performance.now()
   const w = target.width, h = target.height
   const idx = new Uint8Array(initIdx)
-  const plan = dbsPlan(h, params), phases = dbsPhases(plan)
-  const count = Math.max(1, Math.min(options.workers, phases[0].length))
+  const plan = dbsPlan(h, params), S = plan.strips.length, P = params.maxPasses
+  // Jobs that can run at the same time are at least two strips apart
+  const count = Math.max(1, Math.min(options.workers, Math.ceil(S / 2)))
 
   const workers: DbsWorkerLike[] = []
   let fail: (reason: Error) => void = () => {}
@@ -94,27 +97,46 @@ export function dbsRefinePool(target: DbsImage, initIdx: Uint8Array, palette: Pa
     (await Promise.race([Promise.all(plan.strips.map((_, i) => runStrip(i, false))), failed]))
       .reduce((sum, r) => sum + r.energy, 0)
 
+  /** All search jobs, each started once the jobs it depends on are done. Resolves with the accepted count per pass. */
+  const search = (onStrip: (deltaE: number) => void): Promise<number[]> => new Promise(resolve => {
+    const started = Array.from({ length: P }, () => new Uint8Array(S))
+    const done = Array.from({ length: P }, () => new Uint8Array(S))
+    const accepted = new Array<number>(P).fill(0)
+    let passes = P // lowered when a pass changes nothing
+    let running = 0
+    const ready = (p: number, i: number) => !started[p][i] && (i === 0 || done[p][i - 1]) && (p === 0 || done[p - 1][Math.min(i + 1, S - 1)])
+    const pump = () => {
+      for (let p = 0; p < passes; p++) for (let i = 0; i < S; i++) {
+        if (!ready(p, i)) continue
+        started[p][i] = 1
+        running++
+        void runStrip(i, true).then(r => {
+          dbsMergeStrip(idx, w, h, plan, i, r)
+          done[p][i] = 1
+          running--
+          accepted[p] += r.accepted
+          onStrip(r.deltaE)
+          if (i === S - 1) {
+            if (p < passes) params.onPass?.(p + 1, accepted[p], E, idx)
+            if (accepted[p] === 0) passes = Math.min(passes, p + 1)
+          }
+          pump()
+        })
+      }
+      if (running === 0 && (passes === 0 || done[passes - 1][S - 1])) resolve(accepted.slice(0, passes))
+    }
+    pump()
+  })
+
+  let E = 0
   const main = async (): Promise<{ idx: Uint8Array; stats: DbsStats }> => {
     const initialE = await measure()
-    let E = initialE
-    const acceptedPerPass: number[] = []
-    let rowsDone = 0
-    for (let pass = 0; pass < params.maxPasses; pass++) {
-      let accepted = 0
-      for (const phase of phases) {
-        await Promise.race([Promise.all(phase.map(async i => {
-          const r = await runStrip(i, true)
-          dbsMergeStrip(idx, w, h, plan, i, r)
-          accepted += r.accepted
-          E += r.deltaE
-          rowsDone += plan.strips[i].y1 - plan.strips[i].y0
-          options.onProgress?.(rowsDone / (h * params.maxPasses))
-        })), failed])
-      }
-      acceptedPerPass.push(accepted)
-      params.onPass?.(pass + 1, accepted, E, idx)
-      if (accepted === 0) break
-    }
+    E = initialE
+    let stripsDone = 0
+    const acceptedPerPass = await Promise.race([search(deltaE => {
+      E += deltaE
+      options.onProgress?.(++stripsDone / (S * P))
+    }), failed])
     const finalE = await measure()
     const stats = dbsStripStats(params, palette, plan, acceptedPerPass, initialE, finalE, performance.now() - t0)
     stats.workers = count

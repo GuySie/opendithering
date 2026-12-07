@@ -607,17 +607,22 @@ function makeMixingEngine(palette: Palette, params: EngineParams, w: number): En
 }
 
 // --- Strips: the same search, split so that several workers can run it at once ---
-// The image is cut into horizontal strips, and a pass visits the even strips first, then the odd ones. An
-// accepted change only alters c_pe within the eye model's reach (the chroma kernel's radius, plus a few rows
-// for swaps and the mixing model's neighbours), and every strip is taller than that reach. So two strips of
-// the same phase can't affect each other's trials: they can run at the same time, in any order, and every
-// trial's ΔE is still exact. Each strip runs as a self-contained job on a slab: its rows plus a halo that is
-// large enough to compute c_pe exactly on the rows its trials read.
+// The image is cut into horizontal strips, and a pass visits them top to bottom: the raster order of
+// dbsRefine(), one strip per job. Each job is self-contained and runs on a slab: its strip's rows plus a
+// halo large enough to compute c_pe exactly on the rows its trials read.
 //
-// The layout depends only on the image height and the viewing geometry, never on how many workers there are,
-// so the result is the same on every machine (and the same as dbsRefineStrips, which runs the jobs one by one).
-// It is not the same as dbsRefine's: the visiting order differs (raster over the image vs. even strips, then
-// odd), and DBS is order-dependent.
+// An accepted change only alters c_pe within the eye model's reach (the chroma kernel's radius, plus a few
+// rows for swaps and the mixing model's neighbours), and every strip is three times taller than that. So a
+// job only depends on the strips next to it: it can start once the strip above has finished the same pass
+// and the strip below the pass before. The worker pool (dbs-pool.ts) starts jobs by that rule, so several
+// passes move down the image at once, a few strips apart, and every job still sees exactly what it would
+// see in the one-by-one order. The result is therefore the same on every machine, whatever its number of
+// workers, and it is dbsRefine()'s result (c_pe is recomputed per job instead of carried along, which could
+// flip a near-tie; none seen).
+//
+// Earlier design, dropped: even strips first, then odd ones (more jobs can run at once). In the first pass
+// the even strips were refined next to neighbours that weren't yet, and their edge rows took up part of the
+// neighbours' error with a different ink mix. Those rows stayed visible as lines after 30 passes.
 
 export interface DbsStrip { y0: number; y1: number }
 export interface DbsPlan {
@@ -634,20 +639,13 @@ export function dbsPlan(height: number, params: Pick<DbsParams, 'viewingDistance
   // Trials read c_pe up to READ_MARGIN rows outside the strip; that needs the error within `reach` of those
   // rows, and with the mixing model the error of a row needs the inks one row further. One row to spare.
   const halo = reach + READ_MARGIN + 2
-  // Same-phase strips are a whole strip apart, so any height ≥ halo keeps them independent. Taller strips
-  // spend less of each job on its halo.
+  // Jobs running at the same time are a whole strip apart, and a slab may reach only into the strips next
+  // to its own, so any height ≥ halo would do. Taller strips spend less of each job on its halo.
   const minRows = Math.max(MIN_STRIP_ROWS, 3 * halo)
   const count = Math.max(1, Math.floor(height / minRows))
   const strips: DbsStrip[] = []
   for (let i = 0; i < count; i++) strips.push({ y0: Math.round(i * height / count), y1: Math.round((i + 1) * height / count) })
   return { strips, halo }
-}
-
-/** Strip indices per phase: strips of one phase are independent of each other. */
-export function dbsPhases(plan: DbsPlan): number[][] {
-  const even: number[] = [], odd: number[] = []
-  plan.strips.forEach((_, i) => (i % 2 ? odd : even).push(i))
-  return odd.length ? [even, odd] : [even]
 }
 
 export type DbsStripParams = Pick<DbsParams, 'viewingDistanceCm' | 'ppi' | 'useMixing'>
@@ -709,13 +707,13 @@ export function dbsMergeStrip(idx: Uint8Array, width: number, height: number, pl
 
 /**
  * The strip search, run one job at a time on this thread. Same result as the worker pool
- * (dbs-pool.ts), which runs each phase's jobs in parallel; used by the benchmark and scripts.
+ * (dbs-pool.ts), which runs several passes' jobs at once; used by the benchmark and scripts.
  */
 export function dbsRefineStrips(target: DbsImage, initIdx: Uint8Array, palette: Palette, params: DbsParams): { idx: Uint8Array; stats: DbsStats } {
   const t0 = performance.now()
   const w = target.width, h = target.height
   const idx = new Uint8Array(initIdx)
-  const plan = dbsPlan(h, params), phases = dbsPhases(plan)
+  const plan = dbsPlan(h, params)
   const run = (i: number, search: boolean) => dbsRunStrip(dbsCutStrip(target, idx, plan, i, palette, params, search))
   const measure = () => plan.strips.reduce((sum, _, i) => sum + run(i, false).energy, 0)
 
@@ -724,7 +722,7 @@ export function dbsRefineStrips(target: DbsImage, initIdx: Uint8Array, palette: 
   const acceptedPerPass: number[] = []
   for (let pass = 0; pass < params.maxPasses; pass++) {
     let accepted = 0
-    for (const phase of phases) for (const i of phase) {
+    for (let i = 0; i < plan.strips.length; i++) {
       const r = run(i, true)
       dbsMergeStrip(idx, w, h, plan, i, r)
       accepted += r.accepted
