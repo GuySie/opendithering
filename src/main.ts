@@ -2113,11 +2113,11 @@ function applyRotationToImageData(data: ImageData): ImageData {
   return new ImageData(copy, r.width, r.height)
 }
 
-function imageDataToBlob(data: ImageData): Promise<Blob> {
-  const c = document.createElement('canvas')
-  c.width = data.width; c.height = data.height
-  c.getContext('2d')!.putImageData(data, 0, 0)
-  return new Promise(resolve => c.toBlob(b => resolve(b!), 'image/png'))
+// Encoded straight from the pixel bytes, never via canvas.toBlob(): browsers with
+// anti-fingerprinting protection add noise to canvas readback (see src/export/png.ts).
+async function imageDataToBlob(data: ImageData): Promise<Blob> {
+  const { encodePng } = await import('./export/png')
+  return new Blob([encodePng(data)], { type: 'image/png' })
 }
 
 function downloadBlob(blob: Blob, filename: string) {

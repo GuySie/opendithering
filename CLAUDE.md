@@ -108,6 +108,8 @@ src/
 │   ├── opendisplay-pipe.ts    # PIPE_WRITE sliding-window sender
 │   ├── opendisplay-crypto.ts  # OpenDisplay auth handshake + AES-CCM envelope
 │   └── gicisky.ts             # Gicisky BLE upload: isSupported(), encodeImage(), connectDevice(), sendImage()
+├── export/
+│   └── png.ts                 # encodePng(): PNG bytes straight from ImageData (no canvas), see "Export encoding"
 ├── main.ts                    # All UI logic, state, event wiring
 └── style.css
 scripts/
@@ -379,6 +381,14 @@ Each step has a 5-second timeout. Notifications are always received on CMD; imag
 | `none` | Most small devices (2.1", 2.9", 4.2") | Raw plane bytes concatenated |
 | `mode1` | 3.7" EPD (device ID `0x022B`) | `[4B LE total_len]` + per-column chunks: `[0x75][bytePerLine+7][bytePerLine][0x00×4][...column bytes]` |
 | `mode2` | 7.5" (`0x012B`), 10.2" (`0x008B`) | BW+Red planes concatenated, split in half, each half wrapped in 64-byte QuickLZ L1 chunks (0x75), with raw fallback (0x74): `[4B LE half_raw_len][0x75/0x74][total_len][n][...data] ...` |
+
+### Export encoding
+
+PNG and ZIP export encode the file from the `ideal` `ImageData` bytes with `encodePng()` (`src/export/png.ts`: IHDR, one zlib IDAT via `pako`, IEND; 8-bit RGB, or RGBA if any pixel isn't opaque; lazily imported). BMP export (`imageDataToBmpBlob()`) and BLE upload also build their bytes from the `ImageData` directly. **Never produce output through a canvas** (`canvas.toBlob`, `toDataURL`, or `getImageData` after drawing): browsers with anti-fingerprinting protection (Safari, Brave, Firefox `resistFingerprinting`, some extensions) add noise to everything read back from a canvas. Seen 2026-12-07 in a PNG exported from the Ardia browser through the old `canvas.toBlob()` path: 1200×1600 Spectra 6, 162 colours instead of 6, only ~27% of pixels exact, the rest off by 1–2 per channel. 162 = 6 inks × 3³: each channel at 0 or 255 takes three values once ±2 noise is clamped. Reproduced in Chromium by patching canvas readback with ±2 noise (old code: 162 colours; `encodePng`: exactly 6, for all four rotations, and in the ZIP).
+
+Indexed-colour PNG would be smaller, but RGB keeps the files readable by simple tools that expect RGB triplets.
+
+The **input** side still goes through a canvas (`loadFiles()` and `resizeForPreview()` in `main.ts`, `resizeImage()` in `resize.ts`), so on such browsers the source image can be off by ±1–2 per channel before dithering. That is harmless: it is far below what dithering does to the image, and the output colours come from the palette swap, not from the source pixels. The thumbnails' `toDataURL()` is display only.
 
 ### Rotation
 
