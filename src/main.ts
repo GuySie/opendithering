@@ -1653,7 +1653,9 @@ function updatePaletteBadge() {
 
 // ── Export ────────────────────────────────────────────────────────────────
 
-let downloadFormat: 'png' | 'bmp' = 'png'
+type DownloadFormat = 'png' | 'png-compact' | 'bmp'
+const DOWNLOAD_LABELS: Record<DownloadFormat, string> = { png: 'PNG', 'png-compact': 'PNG (compact)', bmp: 'BMP' }
+let downloadFormat: DownloadFormat = 'png'
 
 function updateExportButtons() {
   const hasResult = images.some(i => i.dithered)
@@ -1677,7 +1679,7 @@ btnDownloadMain.addEventListener('click', async () => {
   if (downloadFormat === 'bmp') {
     downloadBlob(imageDataToBmpBlob(rotated), stripExt(img.name) + '_dithered.bmp')
   } else {
-    downloadBlob(await imageDataToBlob(rotated), stripExt(img.name) + '_dithered.png')
+    downloadBlob(await imageDataToBlob(rotated, downloadFormat === 'png-compact'), stripExt(img.name) + '_dithered.png')
   }
 })
 
@@ -1691,8 +1693,8 @@ btnDownloadArrow.addEventListener('click', (e) => {
 splitDownloadMenu.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.split-option')
   if (!btn) return
-  downloadFormat = btn.dataset.format as 'png' | 'bmp'
-  btnDownloadMain.textContent = `↓ ${downloadFormat.toUpperCase()}`
+  downloadFormat = btn.dataset.format as DownloadFormat
+  btnDownloadMain.textContent = `↓ ${DOWNLOAD_LABELS[downloadFormat]}`
   splitDownloadMenu.querySelectorAll('.split-option').forEach(o => {
     (o as HTMLElement).dataset.active = o === btn ? '' : undefined!
     if (o !== btn) delete (o as HTMLElement).dataset.active
@@ -2093,7 +2095,8 @@ btnDownloadZip.addEventListener('click', async () => {
     }
     const ideal = img.ideal
     if (!ideal) continue
-    const blob = await imageDataToBlob(applyRotationToImageData(ideal))
+    // The ZIP holds PNGs; they are compact when that is the chosen download format.
+    const blob = await imageDataToBlob(applyRotationToImageData(ideal), downloadFormat === 'png-compact')
     zip.file(stripExt(img.name) + '_dithered.png', blob)
   }
 
@@ -2153,9 +2156,11 @@ function applyRotationToImageData(data: ImageData): ImageData {
 
 // Encoded straight from the pixel bytes, never via canvas.toBlob(): browsers with
 // anti-fingerprinting protection add noise to canvas readback (see src/export/png.ts).
-async function imageDataToBlob(data: ImageData): Promise<Blob> {
+async function imageDataToBlob(data: ImageData, compact = false): Promise<Blob> {
   const { encodePng } = await import('./export/png')
-  return new Blob([encodePng(data)], { type: 'image/png' })
+  // Indexed PNGs list the calibration's ideal colours first, so a palette index is the ink's position.
+  const paletteOrder = getPaletteVariant(paletteGroupId, calibrationVariantId).colors.map(c => c.ideal)
+  return new Blob([encodePng(data, { compact, paletteOrder })], { type: 'image/png' })
 }
 
 function downloadBlob(blob: Blob, filename: string) {
