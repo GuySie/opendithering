@@ -1805,7 +1805,7 @@ async function doConnect(): Promise<boolean> {
       // A different device than the remembered one: forget the old link.
       if (bleState?.protocol === 'opendisplay') bleDropLink()
       renderBleStatus(`Connecting to ${device.name ?? 'device'}…`)
-      const conn = await connectWithKeys(device, keys => bleConnect(device, keys))
+      const conn = await connectWithKeys(device, (keys, sec2Uid) => bleConnect(device, keys, { sec2Uid }))
       console.info(`OpenDisplay: connected, ${bleDescribeDevice(conn.info)}`)
       const hint = bleFastUploadHint(conn.info)
       if (hint) console.info(`OpenDisplay: ${hint}`)
@@ -1852,6 +1852,30 @@ function setSavedOdKey(name: string, key: Uint8Array | null) {
   } catch { /* storage unavailable: keys just aren't remembered */ }
 }
 
+// Firmware 3.x binds a device's key to its 8-byte hardware ID, which the
+// spec wants stored with the key (SECURITY_V2 § 4.3). By device name too.
+const OD_UIDS_STORAGE = 'odUids'
+
+function savedOdUid(name: string): Uint8Array | null {
+  try {
+    const hex = JSON.parse(localStorage.getItem(OD_UIDS_STORAGE) ?? '{}')[name]
+    return typeof hex === 'string' && /^[0-9a-f]{16}$/.test(hex)
+      ? Uint8Array.from({ length: 8 }, (_, i) => parseInt(hex.slice(i * 2, i * 2 + 2), 16))
+      : null
+  } catch {
+    return null
+  }
+}
+
+function setSavedOdUid(name: string, uid: Uint8Array | null) {
+  try {
+    const uids = JSON.parse(localStorage.getItem(OD_UIDS_STORAGE) ?? '{}')
+    if (uid) uids[name] = toHex(uid)
+    else delete uids[name]
+    localStorage.setItem(OD_UIDS_STORAGE, JSON.stringify(uids))
+  } catch { /* storage unavailable */ }
+}
+
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 }
@@ -1864,7 +1888,10 @@ function toHex(bytes: Uint8Array): string {
  * connected to without encryption after asking: that reply comes before any
  * proof, so something impersonating the device could send it too.
  */
-async function connectWithKeys(device: BluetoothDevice, connect: (keys: Uint8Array[]) => Promise<OdConnection>): Promise<OdConnection> {
+async function connectWithKeys(
+  device: BluetoothDevice,
+  connect: (keys: Uint8Array[], sec2Uid: Uint8Array | null) => Promise<OdConnection>
+): Promise<OdConnection> {
   const name = device.name ?? null
   const savedHex = name ? savedOdKeys()[name] : undefined
   const saved = savedHex ? parseKeyInput(savedHex)?.key ?? null : null
@@ -1872,7 +1899,7 @@ async function connectWithKeys(device: BluetoothDevice, connect: (keys: Uint8Arr
     .filter((k, i, all) => all.findIndex(o => toHex(o) === toHex(k)) === i)
   let conn: OdConnection
   try {
-    conn = await connect(keys)
+    conn = await connect(keys, name ? savedOdUid(name) : null)
   } catch (err) {
     if (!(err instanceof OdAuthError && err.reason === 'not-configured')) throw err
     const ok = confirm(
@@ -1880,14 +1907,20 @@ async function connectWithKeys(device: BluetoothDevice, connect: (keys: Uint8Arr
       'That\'s expected if encryption was turned off on it. If not, something may be impersonating it.\n\n' +
       'Forget the key for this device and connect without encryption?')
     if (!ok) throw err
-    if (name) setSavedOdKey(name, null)
+    if (name) {
+      setSavedOdKey(name, null)
+      setSavedOdUid(name, null)
+    }
     if (odMasterKey) {
       odKeyInput.value = ''
       applyOdKey('')
     }
-    conn = await connect([])
+    conn = await connect([], null)
   }
-  if (conn.key && name) setSavedOdKey(name, conn.key)
+  if (conn.key && name) {
+    setSavedOdKey(name, conn.key)
+    setSavedOdUid(name, conn.info.sec2Uid)
+  }
   return conn
 }
 

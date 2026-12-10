@@ -2,9 +2,15 @@
  * OpenDisplay BLE encryption — Web Crypto implementation.
  * Matches firmware encryption.cpp and py-opendisplay/crypto.py exactly.
  * RFC 4493 (AES-CMAC), RFC 3610 (AES-CCM, L=2, 13-byte nonce, 12-byte tag).
+ *
+ * This file holds the primitives and the firmware 2.x scheme ("v1": command
+ * 0x0050). Firmware 3.x replaced it with SEC2, in opendisplay-sec2.ts, which
+ * reuses the CMAC and CCM here.
  */
 
+/** A firmware 2.x (v1) session. */
 export interface OdSession {
+  kind: 'v1'
   sessionKey: Uint8Array
   sessionId: Uint8Array
   counter: number
@@ -61,7 +67,7 @@ function shl1(b: Uint8Array): Uint8Array {
   return out
 }
 
-async function aesCmac(rawKey: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+export async function aesCmac(rawKey: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
   const Rb = new Uint8Array(16); Rb[15] = 0x87
   const L = await aesEcbBlock(rawKey, new Uint8Array(16))
   const K1 = (L[0] & 0x80) ? xor16(shl1(L), Rb) : shl1(L)
@@ -101,8 +107,10 @@ async function aesCtr(rawKey: Uint8Array, counterBlock: Uint8Array, data: Uint8A
 
 // ── AES-CCM (RFC 3610, L=2, 13-byte nonce, 12-byte tag) ─────────────────────
 
+// Empty input stays empty: CCM with no plaintext has no payload blocks (SEC2
+// seals commands without a payload that way).
 function pad16(data: Uint8Array): Uint8Array {
-  const len = Math.ceil(data.length / 16) * 16 || 16
+  const len = Math.ceil(data.length / 16) * 16
   const out = new Uint8Array(len)
   out.set(data)
   return out
@@ -118,7 +126,7 @@ function ccmCounterBlock(nonce13: Uint8Array, counter: number): Uint8Array {
   return block
 }
 
-async function aesCcmEncrypt(
+export async function aesCcmEncrypt(
   rawKey: Uint8Array,
   nonce13: Uint8Array,
   ad: Uint8Array,
@@ -156,7 +164,7 @@ async function aesCcmEncrypt(
   return out
 }
 
-async function aesCcmDecrypt(
+export async function aesCcmDecrypt(
   rawKey: Uint8Array,
   nonce13: Uint8Array,
   ad: Uint8Array,
@@ -200,7 +208,7 @@ async function aesCcmDecrypt(
 
 const DEFAULT_DEVICE_ID = new Uint8Array([0, 0, 0, 1])
 
-async function deriveSessionKey(
+export async function deriveSessionKey(
   masterKey: Uint8Array,
   clientNonce: Uint8Array,
   serverNonce: Uint8Array,
@@ -226,7 +234,7 @@ async function deriveSessionKey(
   return aesEcbBlock(masterKey, finalInput)
 }
 
-async function deriveSessionId(
+export async function deriveSessionId(
   sessionKey: Uint8Array,
   clientNonce: Uint8Array,
   serverNonce: Uint8Array
@@ -259,6 +267,11 @@ export interface OdKeyInput {
 export function parseKeyInput(input: string): OdKeyInput | null {
   const s = input.trim()
   if (!s) return null
+
+  // Firmware 3 setup and reset screens: /l/?f=1&k=…&i=<6 hex>&… (SECURITY_V2
+  // § 7.8.1). No key in it; `i` is the device id.
+  const setupMatch = s.match(/\/l\/?\?(?:[^#\s]*&)?i=([0-9A-Fa-f]{6})(?:[&#]|$)/)
+  if (setupMatch && /[?&]f=\d/.test(s)) return { key: null, deviceName: 'OD' + setupMatch[1].toUpperCase() }
 
   const urlMatch = s.match(/\/l\/?\?([A-Za-z0-9_=-]+)/)
   if (urlMatch) {
@@ -301,8 +314,10 @@ const AUTH_WRONG_KEY = 0x01
 const AUTH_ALREADY = 0x02
 const AUTH_NOT_CONFIGURED = 0x03
 const AUTH_RATE_LIMIT = 0x04
+// Firmware 3.x on a device with a key: the v1 handshake is gone, use SEC2.
+const AUTH_V2_REQUIRED = 0x05
 
-export type OdAuthFailure = 'wrong-key' | 'not-configured' | 'rate-limit' | 'proof' | 'other'
+export type OdAuthFailure = 'wrong-key' | 'not-configured' | 'rate-limit' | 'proof' | 'v2-required' | 'locked' | 'busy' | 'other'
 
 /** The device refused the handshake, or failed to prove it knows the key. */
 export class OdAuthError extends Error {
@@ -317,6 +332,7 @@ function authStatusError(status: number): OdAuthError {
     case AUTH_WRONG_KEY: return new OdAuthError('Wrong encryption key for this device', 'wrong-key')
     case AUTH_NOT_CONFIGURED: return new OdAuthError('The device has no encryption set up', 'not-configured')
     case AUTH_RATE_LIMIT: return new OdAuthError('Too many key attempts: wait a minute, then try again', 'rate-limit')
+    case AUTH_V2_REQUIRED: return new OdAuthError('The device needs the firmware 3 handshake (SEC2)', 'v2-required')
     default: return new OdAuthError(`Authentication failed (status 0x${status.toString(16).padStart(2, '0')})`)
   }
 }
@@ -380,7 +396,7 @@ export async function authenticate(
   if (diff !== 0) throw new OdAuthError('The device failed to prove it has the same key (server proof mismatch)', 'proof')
 
   const sessionId = await deriveSessionId(sessionKey, clientNonce, serverNonce)
-  return { sessionKey, sessionId, counter: 0, startedAt: performance.now() }
+  return { kind: 'v1', sessionKey, sessionId, counter: 0, startedAt: performance.now() }
 }
 
 /**

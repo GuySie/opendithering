@@ -108,8 +108,8 @@ export async function pipeWrite(
   onProgress?: (sent: number, total: number) => void
 ): Promise<number> {
   // Data per frame: frame minus cmd(2)+seq(1), or minus the encryption
-  // envelope (31) + seq(1) when encrypted.
-  const size = link.session ? p.frame - 32 : p.frame - 3
+  // envelope (31 on firmware 2.x, 18 on 3.x) + seq(1) when encrypted.
+  const size = p.frame - link.frameOverhead - 1
   if (size < 1) throw new Error(`PIPE_WRITE frame size ${p.frame} too small`)
   const chunks: Uint8Array[] = []
   for (let off = 0; off < payload.length; off += size) chunks.push(payload.subarray(off, off + size))

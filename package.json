@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "bench": "tsx scripts/benchmark.ts"
+    "bench": "tsx scripts/benchmark.ts",
+    "check:sec2": "tsx scripts/sec2-check.mts"
   },
   "devDependencies": {
     "@types/pako": "^2.0.4",

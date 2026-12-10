@@ -1,6 +1,7 @@
 import { OdAuthError, authenticate } from './opendisplay-crypto'
 import { OdDisconnectedError, OdEncryptionRequiredError, OdLink, OdSessionEndedError, OdTimeoutError, hex, isAck, isNack } from './opendisplay-link'
 import { negotiatePipe, pipeWrite } from './opendisplay-pipe'
+import { SEC_STATE_CLAIMED, SEC_STATE_LOCKED, sec2Authenticate, sec2ReadStatus } from './opendisplay-sec2'
 
 const SERVICE_UUID = 0x2446
 
@@ -18,6 +19,8 @@ const DIRECT_WRITE_ECHOES = [0x70, 0x71, 0x72, RESP_REFRESH_SUCCESS, RESP_REFRES
 
 // Direct-write data bytes per 0x71 frame. Encrypted: the envelope adds
 // cmd(2)+nonce(16)+len(1)+tag(12) = 31 bytes, and packets must stay <= 185.
+// Firmware 3.x (SEC2) has a smaller envelope (18), but the protocol header
+// keeps the 154-byte budget for now, as py-opendisplay does.
 const CHUNK_SIZE = 230
 const ENCRYPTED_CHUNK_SIZE = 154
 // Compressed START carries [uncompressed_size:4 LE][first zlib bytes] within
@@ -267,6 +270,16 @@ export interface OdDeviceInfo {
   display: OdDisplayConfig | null
   /** Security config `session_timeout_seconds` (0 = none), or null if unknown. */
   sessionTimeoutS: number | null
+  /**
+   * Firmware 3.x with a key (SEC2): the 8-byte device identity its key is
+   * bound to. Null on firmware 2.x and on devices without a key.
+   */
+  sec2Uid: Uint8Array | null
+}
+
+export interface OdConnectOptions {
+  /** The device identity saved with its key on an earlier connect (firmware 3.x). */
+  sec2Uid?: Uint8Array | null
 }
 
 export interface OdConnection {
@@ -301,12 +314,12 @@ export function requestDevice(name?: string | null): Promise<BluetoothDevice> {
  * encryption enabled. Either read failing just leaves that part of `info`
  * null (uploads then use the basic path).
  */
-export async function connectDevice(device: BluetoothDevice, keys: Uint8Array[]): Promise<OdConnection> {
+export async function connectDevice(device: BluetoothDevice, keys: Uint8Array[], options: OdConnectOptions = {}): Promise<OdConnection> {
   const t0 = performance.now()
   const link = await openLink(device)
   const t1 = performance.now()
   try {
-    const result = await identifyDevice(link, keys)
+    const result = await identifyDevice(link, keys, options)
     checkStillConnected(link)
     console.info(`OpenDisplay: connect took ${Math.round(performance.now() - t0)} ms (GATT ${Math.round(t1 - t0)} ms, ${result.timing})`)
     return result
@@ -326,7 +339,8 @@ export async function reconnectDevice(device: BluetoothDevice, keys: Uint8Array[
   const t0 = performance.now()
   const link = await openLink(device)
   try {
-    const key = await startSession(link, keys)
+    // A device that proved it speaks SEC2 is never sent the 2.x handshake again.
+    const key = await startSession(link, keys, { sec2Uid: info.sec2Uid, knownSec2: info.sec2Uid !== null })
     checkStillConnected(link)
     console.info(`OpenDisplay: reconnected in ${Math.round(performance.now() - t0)} ms`)
     return { link, info, key }
@@ -379,21 +393,46 @@ function connectError(err: unknown, device: BluetoothDevice): unknown {
  * Authenticate with the first of `keys` the device accepts; returns it, or
  * null without keys. A wrong key moves on to the next one. Any other refusal
  * throws: a device with encryption on accepts no command without a session.
+ *
+ * Firmware 2.x and 3.x use different handshakes. Rather than spend a round
+ * trip on the firmware version first (seconds on slow devices), the 2.x
+ * handshake is tried first: firmware 3.x answers it with "use the new one"
+ * (status 0x05) without side effects, and SEC2 follows.
  */
-async function startSession(link: OdLink, keys: Uint8Array[]): Promise<Uint8Array | null> {
+async function startSession(
+  link: OdLink,
+  keys: Uint8Array[],
+  options: OdConnectOptions & { knownSec2?: boolean } = {}
+): Promise<Uint8Array | null> {
+  if (keys.length === 0) return null
+  try {
+    if (!options.knownSec2) {
+      const key = await startV1Session(link, keys)
+      if (key) return key
+    }
+    return await startSec2Session(link, keys, options.sec2Uid ?? null, options.knownSec2 ?? false)
+  } catch (err) {
+    if (err instanceof OdAuthError && err.reason === 'not-configured') {
+      // Never fall back to plaintext once a key is set: this reply comes
+      // before any proof, so anything impersonating the device could send
+      // it to switch encryption off (a downgrade).
+      throw new OdAuthError(`${link.device.name ?? 'The device'} says it has no encryption set up, but a key is set for it, ` +
+        'so it wasn\'t connected to. If encryption was turned off on it, connect again and confirm.', 'not-configured')
+    }
+    throw err
+  }
+}
+
+/** The firmware 2.x handshake. Returns null when the device asks for SEC2 instead. */
+async function startV1Session(link: OdLink, keys: Uint8Array[]): Promise<Uint8Array | null> {
   for (let i = 0; i < keys.length; i++) {
     try {
       link.session = await authenticate(link, keys[i])
       link.masterKey = keys[i]
+      link.sec2Uid = null
       return keys[i]
     } catch (err) {
-      if (err instanceof OdAuthError && err.reason === 'not-configured') {
-        // Never fall back to plaintext once a key is set: this reply comes
-        // before any proof, so anything impersonating the device could send
-        // it to switch encryption off (a downgrade).
-        throw new OdAuthError(`${link.device.name ?? 'The device'} says it has no encryption set up, but a key is set for it, ` +
-          'so it wasn\'t connected to. If encryption was turned off on it, connect again and confirm.', 'not-configured')
-      }
+      if (err instanceof OdAuthError && err.reason === 'v2-required') return null
       if (err instanceof OdAuthError && err.reason === 'wrong-key' && i < keys.length - 1) {
         console.info('OpenDisplay: key rejected; trying the next one')
         continue
@@ -404,11 +443,86 @@ async function startSession(link: OdLink, keys: Uint8Array[]): Promise<Uint8Arra
   return null
 }
 
+// The device answers a handshake with "busy" during a display refresh, and
+// each start counts towards its limit of 10 per minute.
+const SEC2_BUSY_RETRIES = 2
+const SEC2_BUSY_WAIT = 4_000
+// "At most 3 HELLOs per connection" (SECURITY_V2 § 8.8).
+const SEC2_MAX_TRIES = 3
+
+/**
+ * The firmware 3.x handshake (SEC2). Keys are bound to the device's 8-byte
+ * identity: the one saved with the key is used when there is one, as the
+ * spec asks, else the one the device reports. If they differ, both are tried
+ * (a stale saved identity would otherwise lock the user out for good; the
+ * identity isn't secret, and a wrong one just fails the handshake).
+ */
+async function startSec2Session(link: OdLink, keys: Uint8Array[], savedUid: Uint8Array | null, skipStatus: boolean): Promise<Uint8Array> {
+  const uids: Uint8Array[] = savedUid ? [savedUid] : []
+  if (!skipStatus || !savedUid) {
+    const status = await sec2ReadStatus(link)
+    if (status.state === SEC_STATE_LOCKED) {
+      throw new OdAuthError('The device\'s key record is damaged ("locked"): it needs a factory reset', 'locked')
+    }
+    if (status.state !== SEC_STATE_CLAIMED) throw new OdAuthError('The device has no encryption set up', 'not-configured')
+    if (!uids.some(u => sameBytes(u, status.uid))) {
+      if (savedUid) console.warn('OpenDisplay: the device reports a different hardware ID than the one saved with its key')
+      uids.push(status.uid)
+    }
+    if (status.keyLegacy) {
+      console.info('OpenDisplay: this device still uses its key from firmware 2.x. Other apps (the toolbox, Home Assistant) ' +
+        'replace such a key with a new one by default; this app then needs the new key.')
+    }
+  }
+  let tries = 0
+  let lastError: unknown = null
+  for (const uid of uids) {
+    for (const key of keys) {
+      if (tries++ >= SEC2_MAX_TRIES) throw lastError
+      try {
+        link.session = await sec2AuthenticateRetrying(link, key, uid)
+        link.masterKey = key
+        link.sec2Uid = uid
+        return key
+      } catch (err) {
+        if (!(err instanceof OdAuthError && err.reason === 'wrong-key')) throw err
+        lastError = err
+        console.info('OpenDisplay: key rejected')
+      }
+    }
+  }
+  throw lastError
+}
+
+async function sec2AuthenticateRetrying(link: OdLink, key: Uint8Array, uid: Uint8Array) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await sec2Authenticate(link, key, uid)
+    } catch (err) {
+      if (!(err instanceof OdAuthError && err.reason === 'busy') || attempt >= SEC2_BUSY_RETRIES) throw err
+      console.info('OpenDisplay: device busy; retrying the handshake shortly')
+      await new Promise(resolve => setTimeout(resolve, SEC2_BUSY_WAIT))
+    }
+  }
+}
+
+/** Open a new session on a live link, with the key and scheme of the last one. */
+async function renewSession(link: OdLink): Promise<void> {
+  if (!link.masterKey) return
+  link.session = link.sec2Uid
+    ? await sec2AuthenticateRetrying(link, link.masterKey, link.sec2Uid)
+    : await authenticate(link, link.masterKey)
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
 /**
  * Authenticate (if a key is given) and read what the device supports, on an
  * already connected link.
  */
-export async function identifyDevice(link: OdLink, keys: Uint8Array[]): Promise<OdConnection & { timing: string }> {
+export async function identifyDevice(link: OdLink, keys: Uint8Array[], options: OdConnectOptions = {}): Promise<OdConnection & { timing: string }> {
   const t1 = performance.now()
   link.drain()
   // Firmware that idles between commands (older builds, low-power configs,
@@ -416,7 +530,7 @@ export async function identifyDevice(link: OdLink, keys: Uint8Array[]): Promise<
   // a round trip on the firmware version: request it now, alongside auth (it
   // is always plaintext and needs no session), and collect the reply last.
   const versionRequested = await requestFirmwareVersion(link)
-  const key = await startSession(link, keys)
+  const key = await startSession(link, keys, options)
   const t2 = performance.now()
   // Without a key, this is where a device with encryption on says so
   // (readDeviceConfig rethrows that).
@@ -429,7 +543,7 @@ export async function identifyDevice(link: OdLink, keys: Uint8Array[]): Promise<
   const ms = (a: number, b: number) => `${Math.round(b - a)} ms`
   const timing = `auth ${keys.length ? ms(t1, t2) : 'none'}, config ${ms(t2, t3)}, ` +
     `firmware version ${versionRequested ? `+${ms(t3, t4)} (requested up front)` : 'not requested'}`
-  return { link, info: { firmware, display, sessionTimeoutS }, key, timing }
+  return { link, info: { firmware, display, sessionTimeoutS, sec2Uid: link.sec2Uid }, key, timing }
 }
 
 export async function readFirmwareVersion(link: OdLink): Promise<OdFirmwareVersion | null> {
@@ -489,13 +603,16 @@ export async function readDeviceConfig(link: OdLink): Promise<OdStoredConfig> {
   }
 }
 
-// Fixed payload size of each TLV packet type. Packets carry no length field,
-// so reaching the display packet means knowing the size of everything before
-// it (py-opendisplay config_parser._get_packet_size).
+// Fixed payload size of each TLV packet type below 0x80. Those carry no
+// length field, so reaching the display packet means knowing the size of
+// everything before it (py-opendisplay config_parser._get_packet_size).
 const TLV_PACKET_SIZES: Record<number, number> = {
   0x01: 22, 0x02: 22, 0x04: 30, 0x20: 46, 0x21: 22, 0x23: 30, 0x24: 30, 0x25: 30,
-  0x26: 160, 0x27: 64, 0x28: 32, 0x29: 32, 0x2A: 32, 0x2B: 32, 0x2C: 288,
+  0x26: 160, 0x27: 64, 0x28: 32, 0x29: 32, 0x2A: 32, 0x2B: 32, 0x2C: 288, 0x2D: 128,
 }
+// Types from 0x80 (firmware 3.x: panel drive data and such) carry their body
+// length: [packet_number:1][packet_type:1][len:2 LE][body].
+const TLV_LENGTH_PREFIXED_MIN = 0x80
 
 /** What uploads need from the device's stored config. */
 export interface OdStoredConfig {
@@ -517,6 +634,11 @@ export function parseDeviceConfig(raw: Uint8Array): OdStoredConfig {
   let off = 0
   while (off + 2 <= packets.length) {
     const type = packets[off + 1]  // [packet_number:1][packet_type:1][data]
+    if (type >= TLV_LENGTH_PREFIXED_MIN) {
+      if (off + 4 > packets.length) break
+      off += 4 + (packets[off + 2] | (packets[off + 3] << 8))
+      continue
+    }
     off += 2
     const size = TLV_PACKET_SIZES[type]
     if (size === undefined || off + size > packets.length) break
@@ -642,7 +764,8 @@ function uploadOverride(): string | null {
  * `onProgress` reports bytes of the streamed payload.
  *
  * With encryption, the device may end the session after its configured
- * `session_timeout_seconds` (0 = never, the default). Like py-opendisplay,
+ * `session_timeout_seconds` (firmware 2.x: 0 = never, the default; firmware
+ * 3.x: the lifetime its handshake reported, 1 hour by default). Like py-opendisplay,
  * re-authenticate up front once the session is 90 % of the way there; if the
  * device ends it mid-upload anyway, re-authenticate and send again, once.
  * (If it drops the link instead, after 10 rejected frames, this throws
@@ -654,18 +777,18 @@ export async function sendImage(
   info: OdDeviceInfo,
   onProgress?: (sent: number, total: number) => void
 ): Promise<UploadStats> {
-  const timeoutS = info.sessionTimeoutS ?? 0
+  const timeoutS = link.session?.kind === 'sec2' ? link.session.timeoutS : info.sessionTimeoutS ?? 0
   if (link.session && link.masterKey && timeoutS > 0 &&
       performance.now() - link.session.startedAt >= 0.9 * timeoutS * 1000) {
     console.info(`OpenDisplay: encryption session near its ${timeoutS} s timeout; re-authenticating`)
-    link.session = await authenticate(link, link.masterKey)
+    await renewSession(link)
   }
   try {
     return await sendImageOnce(link, imageBytes, info, onProgress)
   } catch (err) {
     if (!(err instanceof OdSessionEndedError) || !link.masterKey || !link.connected) throw err
     console.info('OpenDisplay: the device ended the encryption session; re-authenticating and sending again')
-    link.session = await authenticate(link, link.masterKey)
+    await renewSession(link)
     return await sendImageOnce(link, imageBytes, info, onProgress)
   }
 }
@@ -751,7 +874,7 @@ async function directWrite(
   link.drain()
   await link.send(CMD_DIRECT_WRITE_START)
   const f = await readStartResponse(link)
-  if (!isAck(f, CMD_DIRECT_WRITE_START)) throw new Error(`Unexpected response to upload start: ${hex(f)}`)
+  if (!isAck(f, CMD_DIRECT_WRITE_START)) throw startRefusal(f) ?? new Error(`Unexpected response to upload start: ${hex(f)}`)
   const autoCompleted = await sendDataChunks(link, data, 0, data.length, onProgress)
   await finishDirectWrite(link, autoCompleted, onTransferred)
 }
@@ -777,6 +900,8 @@ async function directWriteCompressed(
   await link.send(CMD_DIRECT_WRITE_START, start)
   const f = await readStartResponse(link)
   if (!isAck(f, CMD_DIRECT_WRITE_START)) {
+    const refusal = startRefusal(f)
+    if (refusal) throw refusal
     // [0xFF][0x70], or [0xFF][0xFF] from older firmware
     console.warn(`OpenDisplay: compressed upload rejected (${hex(f)}); sending uncompressed`)
     return false
@@ -785,6 +910,21 @@ async function directWriteCompressed(
   const autoCompleted = await sendDataChunks(link, z.subarray(head.length), head.length, z.length, onProgress)
   await finishDirectWrite(link, autoCompleted, onTransferred)
   return true
+}
+
+// Firmware 3.x upload START refusals: [0xFF][0x70][code][0x00]
+const START_NACK_NEEDS_MIGRATION = 0x08
+const START_NACK_PANEL_BUSY = 0x09
+
+/** The reason firmware 3.x gave for refusing an upload START, if it gave one we know. */
+function startRefusal(f: Uint8Array): Error | null {
+  if (f.length !== 4 || !isNack(f, CMD_DIRECT_WRITE_START)) return null
+  if (f[2] === START_NACK_NEEDS_MIGRATION) {
+    return new Error('The display\'s stored configuration lacks the panel drive data firmware 3 needs (it was written for ' +
+      'firmware 2, or by an older app). Open the display in the OpenDisplay toolbox and save its configuration again.')
+  }
+  if (f[2] === START_NACK_PANEL_BUSY) return new Error('The panel is busy. Try again in a moment.')
+  return null
 }
 
 async function readStartResponse(link: OdLink): Promise<Uint8Array> {
