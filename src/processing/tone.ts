@@ -375,7 +375,7 @@ export function applyClarity(data: Uint8ClampedArray, width: number, height: num
     const pi = i * 4
     const bi = i * 4
     const origR = data[pi], origG = data[pi + 1], origB = data[pi + 2]
-    const L = rec709Luminance(origR / 255, origG / 255, origB / 255)
+    const L = rec709Luminance(origR, origG, origB)
     const midtoneWeight = 4 * L * (1 - L)
     const blend = amount * midtoneWeight
     data[pi]     = Math.min(255, Math.max(0, Math.round(origR + (origR - blurred[bi])     * blend)))
