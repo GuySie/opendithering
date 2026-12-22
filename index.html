@@ -374,10 +374,12 @@
               <button class="split-option" data-format="png">PNG</button>
               <button class="split-option" data-format="png-compact" data-tooltip="Smaller file with the same pixels: greyscale or indexed-colour PNG instead of RGB. Not every tool reads these as RGB.">PNG (compact)</button>
               <button class="split-option" data-format="bmp">BMP</button>
+              <button class="split-option" data-format="bin" id="btnFormatBin" hidden>BIN (raw panel data)</button>
             </div>
           </div>
           <button class="btn-secondary" id="btnDownloadZip" disabled>↓ ZIP (all)</button>
         </div>
+        <p class="export-error" id="exportError" role="alert" hidden></p>
         <div class="export-row">
           <div class="split-btn">
             <button class="btn-secondary split-main" id="btnUploadDevice" disabled>↑ OpenDisplay BLE</button>

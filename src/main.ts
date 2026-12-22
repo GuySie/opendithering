@@ -892,14 +892,14 @@ presetSelect.addEventListener('change', () => {
     setDimsEditable(false)
     paletteGroupId = preset.paletteGroupId
     paletteSelect.value = paletteGroupId
-    const group = getPaletteGroup(paletteGroupId)
-    calibrationVariantId = group.variants[0].id
+    calibrationVariantId = preset.paletteVariantId ?? getPaletteGroup(paletteGroupId).variants[0].id
     populateCalibrationSelect(paletteGroupId)
     applyPresetPpi(preset.id)
     renderSwatches()
     dimWidth.value = String(preset.width)
     dimHeight.value = String(preset.height)
   }
+  updateRawFormatOption()
   applyOrientation()
   updateCropWidget()
   invalidateAll()
@@ -1653,9 +1653,33 @@ function updatePaletteBadge() {
 
 // ── Export ────────────────────────────────────────────────────────────────
 
-type DownloadFormat = 'png' | 'png-compact' | 'bmp'
-const DOWNLOAD_LABELS: Record<DownloadFormat, string> = { png: 'PNG', 'png-compact': 'PNG (compact)', bmp: 'BMP' }
+type DownloadFormat = 'png' | 'png-compact' | 'bmp' | 'bin'
+const DOWNLOAD_LABELS: Record<DownloadFormat, string> = { png: 'PNG', 'png-compact': 'PNG (compact)', bmp: 'BMP', bin: 'BIN' }
 let downloadFormat: DownloadFormat = 'png'
+const exportError = el<HTMLParagraphElement>('exportError')
+
+function setExportError(message: string | null) {
+  exportError.textContent = message ?? ''
+  exportError.hidden = !message
+}
+
+function setDownloadFormat(format: DownloadFormat) {
+  downloadFormat = format
+  btnDownloadMain.textContent = `↓ ${DOWNLOAD_LABELS[format]}`
+  splitDownloadMenu.querySelectorAll<HTMLElement>('.split-option').forEach(o => {
+    if (o.dataset.format === format) o.dataset.active = ''
+    else delete o.dataset.active
+  })
+  setExportError(null)
+}
+
+/** The raw .bin export only exists for some panels; fall back to PNG when leaving them. */
+function updateRawFormatOption() {
+  const available = !!DISPLAY_PRESETS.find(p => p.id === presetSelect.value)?.rawFormat
+  el<HTMLButtonElement>('btnFormatBin').hidden = !available
+  if (!available && downloadFormat === 'bin') setDownloadFormat('png')
+  setExportError(null)
+}
 
 function updateExportButtons() {
   const hasResult = images.some(i => i.dithered)
@@ -1675,9 +1699,17 @@ function updateExportButtons() {
 btnDownloadMain.addEventListener('click', async () => {
   const img = images.find(i => i.id === activeId)
   if (!img?.ideal) return
+  setExportError(null)
   const rotated = applyRotationToImageData(img.ideal)
   if (downloadFormat === 'bmp') {
     downloadBlob(imageDataToBmpBlob(rotated), stripExt(img.name) + '_dithered.bmp')
+  } else if (downloadFormat === 'bin') {
+    const { encodeEl285tw2 } = await import('./export/el285tw2')
+    try {
+      downloadBlob(new Blob([encodeEl285tw2(rotated)], { type: 'application/octet-stream' }), stripExt(img.name) + '_dithered.bin')
+    } catch (err: unknown) {
+      setExportError(errorMessage(err))
+    }
   } else {
     downloadBlob(await imageDataToBlob(rotated, downloadFormat === 'png-compact'), stripExt(img.name) + '_dithered.png')
   }
@@ -1693,12 +1725,7 @@ btnDownloadArrow.addEventListener('click', (e) => {
 splitDownloadMenu.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.split-option')
   if (!btn) return
-  downloadFormat = btn.dataset.format as DownloadFormat
-  btnDownloadMain.textContent = `↓ ${DOWNLOAD_LABELS[downloadFormat]}`
-  splitDownloadMenu.querySelectorAll('.split-option').forEach(o => {
-    (o as HTMLElement).dataset.active = o === btn ? '' : undefined!
-    if (o !== btn) delete (o as HTMLElement).dataset.active
-  })
+  setDownloadFormat(btn.dataset.format as DownloadFormat)
   splitDownloadMenu.hidden = true
   btnDownloadArrow.setAttribute('aria-expanded', 'false')
 })

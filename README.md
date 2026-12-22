@@ -17,12 +17,12 @@ This app is an experiment to find the optimal dithering algorithm and settings f
 - **Gamut mapping** — optionally pulls colours the panel physically can't show onto a colour it can, so dithering doesn't have to fake them (and DBS doesn't create edge halos). *Closest colour* keeps as much saturation as the panel allows; *Towards grey* trades saturation for lightness with a slider
 - **Palette-accurate output** — each palette carries both *measured* colors (how the panel actually looks) and *ideal* colors (what the device expects); dithering runs against calibrated, export uses ideal
 - **Calibration variants** — choose from different color profiles per panel type: community estimations, datasheet typicals (GoodDisplay GDEP133C02), and real colorimeter measurements (CR30, 5-sample CIELAB averages)
-- **Multiple display presets** — Seeed reTerminal, TRMNL, Waveshare PhotoPainter, Pimoroni Inky Impression, Soldered Inkplate, Solum M3 ESL, Gicisky ESL, GoodDisplay, or custom dimensions and panels
+- **Multiple display presets** — Seeed reTerminal, TRMNL, Waveshare PhotoPainter, Pimoroni Inky Impression, Soldered Inkplate, Solum M3 ESL, Gicisky ESL, GoodDisplay, Bloomin8 EinkCanvas 28.5" (6 or 14 colours), or custom dimensions and panels
 - **Image adjustments** — tone mapping, saturation, exposure, clarity (midtone unsharp mask), dynamic range compression, per-channel RGB gains, and per-hue saturation bands
 - **Auto Tune** — one click applies the Pre-DBS preset and runs a 10-pass DBS refine
 - **Color space control** — dither in RGB, CIELAB, OKLab, or OKLab chroma-aware; independently choose error diffusion space and nearest-color distance space
 - **Zoom / pan** — click the preview canvas to zoom to 1:1 pixels and drag to pan the full image
-- **Export** — downloads a PNG or BMP sized exactly to the display, using ideal palette colors; rotation is applied before export
+- **Export** — downloads a PNG or BMP sized exactly to the display, using ideal palette colors; rotation is applied before export. For the Bloomin8 28.5" also a raw `.bin` the frame can display directly (send it with its `/image/dataUpload` API)
 - **OpenDisplay upload** — send the dithered image directly to an [OpenDisplay](https://opendisplay.org/) device over Web Bluetooth. Requires Chrome or Edge. Preliminary support for Gicisky/Picksmart ESL also added (but only tested on 7.5" tag)
 
 Read the blog for more information: https://style.oversubstance.net/2026/06/dithering-is-obsolete-except-when-it-isnt-creating-opendithering/
@@ -32,6 +32,7 @@ Read the blog for more information: https://style.oversubstance.net/2026/06/dith
 | Panel type | Colors |
 |---|---|
 | Spectra 6 | Black, White, Red, Green, Blue, Yellow |
+| Spectra 6 extended (14-color) | The six above plus Orange, Cyan, Yellow-green, Teal, Dark blue, Light blue, Deep red, Pink |
 | ACeP (Gallery) | Black, White, Red, Green, Blue, Yellow, Orange |
 | BW | Black, White |
 | BWR | Black, White, Red |
