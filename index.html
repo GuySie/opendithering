@@ -373,10 +373,12 @@
             <div class="split-menu" id="splitDownloadMenu" hidden>
               <button class="split-option" data-format="png">PNG</button>
               <button class="split-option" data-format="bmp">BMP</button>
+              <button class="split-option" data-format="bin" id="btnFormatBin" hidden>BIN (raw panel data)</button>
             </div>
           </div>
           <button class="btn-secondary" id="btnDownloadZip" disabled>↓ ZIP (all)</button>
         </div>
+        <p class="export-error" id="exportError" role="alert" hidden></p>
         <div class="export-row">
           <div class="split-btn">
             <button class="btn-secondary split-main" id="btnUploadDevice" disabled>↑ OpenDisplay BLE</button>

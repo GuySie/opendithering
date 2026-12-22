@@ -36,6 +36,8 @@ export interface DisplayPreset {
   width: number
   height: number
   paletteGroupId: string
+  paletteVariantId?: string  // calibration to select with this preset; default: the group's first variant
+  rawFormat?: 'el285tw2'     // panel-native .bin export offered for this preset (src/export/el285tw2.ts)
   diagonalInches?: number  // physical screen diagonal; used to derive PPI for DBS refine
 }
 

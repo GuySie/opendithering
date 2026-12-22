@@ -83,6 +83,23 @@ export const spectra6Group: PaletteGroup = {
       },
     },
     {
+      // CHNSpec CR30, Bloomin8 28.5" (EL285TW2, 2160x3060), panel temperature entered as 21 °C, 2026-12-22.
+      // sRGB under D65/2° from raw reflectance spectra (epaper-colorcal). Average of 10 reads per
+      // color across two seatings (5 each, the second after explicit black/white calibration), which
+      // agreed to within ΔE00 1.0 per color. Blue and dark-blue are outside sRGB (red clamped to 0).
+      // Raw spectra: bloomin8_14.spectra.json, bloomin8_14_cal.spectra2.json (not in this repo).
+      id: 'spectra6-guysie-28in5',
+      name: 'guysie (28.5")',
+      colors: [
+        { name: 'black', measured: [40, 37, 64], ideal: [0, 0, 0] },
+        { name: 'white', measured: [137, 150, 154], ideal: [255, 255, 255] },
+        { name: 'green', measured: [38, 86, 71], ideal: [0, 255, 0] },
+        { name: 'blue', measured: [0, 65, 134], ideal: [0, 0, 255] },
+        { name: 'red', measured: [110, 22, 15], ideal: [255, 0, 0] },
+        { name: 'yellow', measured: [146, 142, 9], ideal: [255, 255, 0] },
+      ],
+    },
+    {
       // GDEP133C02 datasheet rev 1.0 §8.1 typical L*a*b* (Eye-One Pro3 Plus, 25 °C).
       // measuredLab is the source of truth; measured sRGB is derived by the registry
       // (values shown here are that derivation, kept for reference).

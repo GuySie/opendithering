@@ -4,6 +4,7 @@ import { bwGroup } from './bw'
 import { bwrGroup } from './bwr'
 import { bwryGroup } from './bwry'
 import { spectra6Group } from './spectra6'
+import { spectra14Group } from './spectra14'
 import { acepGroup } from './acep'
 import { grayscale4Group, grayscale8Group, grayscale16Group } from './grayscale'
 
@@ -47,6 +48,7 @@ registerPaletteGroup(bwGroup)
 registerPaletteGroup(bwrGroup)
 registerPaletteGroup(bwryGroup)
 registerPaletteGroup(spectra6Group)
+registerPaletteGroup(spectra14Group)
 registerPaletteGroup(acepGroup)
 registerPaletteGroup(grayscale4Group)
 registerPaletteGroup(grayscale8Group)
