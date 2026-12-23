@@ -429,7 +429,8 @@ The **input** side still goes through a canvas (`loadFiles()` and `resizeForPrev
 - **The codes are not OpenDisplay's:** black 1, white 2, yellow 3, red 4, orange 5, blue 6, green 7, cyan 8, yellow-green 9, teal A, dark-blue B, light-blue C, deep-red D, pink E. `0x0` leaves the pixel as it was in the previous image.
 - **Colours must match exactly;** an unknown colour or wrong size fails with a message under the export buttons (`#exportError`) instead of a nearest-colour guess.
 - **No upload from the app:** the site is HTTPS, the frame only offers plain HTTP on the local network, which browsers will probably block. Send the file with the frame awake: `curl -F "dithered_image=@image.bin;type=application/octet-stream" "http://<frame-ip>/image/dataUpload?filename=image.bin"`. A 200 means accepted, not refreshed. The normal `/upload` takes JPEG and is wrong for dithered images.
-- Not confirmed on the frame yet: a file exported by the app, and which way up landscape images land (the app turns them 270° clockwise).
+- **Confirmed on the frame** (Guy, 2026-12-23): `.bin` files exported by the app display (a flower image). Not recorded yet: which way up landscape images land (the app turns them 270° clockwise), and how 14-colour dithering looks next to 6-colour.
+- Home Assistant can send the file too, waking the frame over Bluetooth first: [balloob/bloomin8-home-assistant](https://github.com/balloob/bloomin8-home-assistant), Library menu → *Show pre-dithered file…*, or the `upload_dithered_image_data` action (base64). It posts to the same endpoint (from its code, not tried). Its normal photo upload re-encodes to JPEG and the frame dithers again, so don't use that for dithered images.
 
 ### Rotation
 
