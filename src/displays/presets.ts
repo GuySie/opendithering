@@ -38,8 +38,8 @@ export const DISPLAY_PRESETS: DisplayPreset[] = [
   { id: 'solum-m3-35-bwry',            name: 'M3 3.5" BWRY',              manufacturer: 'Solum',         width: 184,  height: 384,  paletteGroupId: 'bwry', diagonalInches: 3.5 },
   { id: 'solum-m3-42-bwry',            name: 'M3 4.2" BWRY',              manufacturer: 'Solum',         width: 400,  height: 300,  paletteGroupId: 'bwry', diagonalInches: 4.2 },
   { id: 'gooddisplay-gdeb0709e01',     name: 'GDEB0709E01',               manufacturer: 'GoodDisplay',   width: 1200, height: 1600, paletteGroupId: 'spectra6', diagonalInches: 7.09 },
-  { id: 'bloomin8-28in5-e6', name: 'EinkCanvas 28.5" (E6)', manufacturer: 'Bloomin8', width: 2160, height: 3060, paletteGroupId: 'spectra6', paletteVariantId: 'spectra6-guysie-28in5', rawFormat: 'el285tw2', diagonalInches: 28.5 },
-  { id: 'bloomin8-28in5-14c', name: 'EinkCanvas 28.5" (14-color)', manufacturer: 'Bloomin8', width: 2160, height: 3060, paletteGroupId: 'spectra14', rawFormat: 'el285tw2', diagonalInches: 28.5 },
+  { id: 'bloomin8-28in5-e6', name: 'EinkCanvas 28.5" (E6)', manufacturer: 'Bloomin8', width: 2160, height: 3060, paletteGroupId: 'spectra6', paletteVariantId: 'spectra6-guysie-28in5', rawFormat: 'el285tw2', quarterTurn: 90, diagonalInches: 28.5 },
+  { id: 'bloomin8-28in5-14c', name: 'EinkCanvas 28.5" (14-color)', manufacturer: 'Bloomin8', width: 2160, height: 3060, paletteGroupId: 'spectra14', rawFormat: 'el285tw2', quarterTurn: 90, diagonalInches: 28.5 },
   { id: 'custom',                     name: 'Custom',                    manufacturer: '',              width: 800, height: 480, paletteGroupId: 'spectra6' },
 ]
 

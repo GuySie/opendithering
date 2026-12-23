@@ -38,6 +38,7 @@ export interface DisplayPreset {
   paletteGroupId: string
   paletteVariantId?: string  // calibration to select with this preset; default: the group's first variant
   rawFormat?: 'el285tw2'     // panel-native .bin export offered for this preset (src/export/el285tw2.ts)
+  quarterTurn?: 90 | 270     // Rotation used when the image's orientation isn't the panel's; default 270
   diagonalInches?: number  // physical screen diagonal; used to derive PPI for DBS refine
 }
 

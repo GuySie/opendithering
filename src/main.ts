@@ -519,7 +519,11 @@ function applyOrientation(): boolean {
     activeImg ? activeImg.original.height > activeImg.original.width : nativePortrait
   const swap = w !== h && wantPortrait !== nativePortrait
   const deg = parseInt(bleRotation.value)
-  if (swap !== (deg === 90 || deg === 270)) bleRotation.value = swap ? '270' : '0'
+  const turn = DISPLAY_PRESETS.find(p => p.id === presetSelect.value)?.quarterTurn ?? 270
+  // The previous preset's default turn isn't the user's choice, so it doesn't carry over
+  const staleDefault = swap && turn !== lastQuarterTurn && deg === lastQuarterTurn
+  if (swap !== (deg === 90 || deg === 270) || staleDefault) bleRotation.value = swap ? String(turn) : '0'
+  lastQuarterTurn = turn
   const [newW, newH] = swap ? [h, w] : [w, h]
   const changed = newW !== displayWidth || newH !== displayHeight
   displayWidth = newW
@@ -527,6 +531,9 @@ function applyOrientation(): boolean {
   checkRotationConflict()
   return changed
 }
+
+/** Default quarter turn of the preset applyOrientation() last ran for. */
+let lastQuarterTurn = 270
 
 function rotatePixels(
   pixels: Uint8ClampedArray, width: number, height: number, degrees: number
