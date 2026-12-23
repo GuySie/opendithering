@@ -435,7 +435,7 @@ The **input** side still goes through a canvas (`loadFiles()` and `resizeForPrev
 
 ### Bloomin8 upload
 
-**↑ Send to Bloomin8** (`#bloomin8Upload`, replaces the BLE upload controls for presets with `rawFormat`) wakes the frame over Bluetooth and sends the `.bin` over Wi-Fi (`src/ble/bloomin8.ts`). **Works on the real frame with portrait photos** (Guy, 2026-12-23, `preview` build); landscape came out upside down with the app's usual 270° turn, so these presets use 90° (`quarterTurn`). Protocol taken from the code of [balloob/bloomin8-home-assistant](https://github.com/balloob/bloomin8-home-assistant).
+**↑ Send to Bloomin8** (`#bloomin8Upload`, replaces the BLE upload controls for presets with `rawFormat`) wakes the frame over Bluetooth and sends the `.bin` over Wi-Fi (`src/ble/bloomin8.ts`). **Works on the real frame**, portrait and landscape (Guy, 2026-12-23, `preview` build). Landscape came out upside down with the app's usual 270° turn, so these presets use 90° (`quarterTurn`). Protocol taken from the code of [balloob/bloomin8-home-assistant](https://github.com/balloob/bloomin8-home-assistant).
 
 1. If the frame was used earlier in this page session, `GET /state` at its last IP: an answer skips Bluetooth.
 2. Otherwise connect over Bluetooth (chooser filter: manufacturer `0x013F` with `BATT` at byte 6), wake it (`0xF001` ← `01`, then `00`), and ask for its IP (`{"cmd":"getInfo"}\r\n` to `0xFFF2`, JSON lines back on `0xFFF1`, `data.sip`) until Wi-Fi is up.
