@@ -380,6 +380,13 @@
           <button class="btn-secondary" id="btnDownloadZip" disabled>↓ ZIP (all)</button>
         </div>
         <p class="export-error" id="exportError" role="alert" hidden></p>
+        <div id="bloomin8Upload" hidden>
+          <div class="export-row">
+            <button class="btn-secondary" id="btnSendBloomin8" disabled>↑ Send to Bloomin8</button>
+          </div>
+          <p class="ble-status" id="bloomin8Status" role="status"><span class="ble-dot"></span><span id="bloomin8StatusText"></span></p>
+        </div>
+        <div id="bleUpload">
         <div class="export-row">
           <div class="split-btn">
             <button class="btn-secondary split-main" id="btnUploadDevice" disabled>↑ OpenDisplay BLE</button>
@@ -401,6 +408,7 @@
         </div>
         <p class="ble-status" id="bleStatus"><span class="ble-dot"></span><span id="bleStatusText">Not connected</span></p>
         <p class="export-hint" id="bleCompatHint">BLE upload requires a compatible browser (Chrome or Edge). Firefox and Safari are not supported.</p>
+        </div>
       </section>
 
     </aside>

@@ -19,6 +19,7 @@ import { isSupported as giciskyIsSupported, connectDevice as giciskyConnect, enc
 import type { GiciskyConnection } from './ble/gicisky'
 import { OdAuthError, parseKeyInput } from './ble/opendisplay-crypto'
 import { OdDisconnectedError } from './ble/opendisplay-link'
+import type { Bloomin8Frame, Bloomin8Step } from './ble/bloomin8'
 import { downscaleLinear } from './processing/preview'
 
 // ── State ──────────────────────────────────────────────────────────────────
@@ -1678,6 +1679,9 @@ function updateRawFormatOption() {
   const available = !!DISPLAY_PRESETS.find(p => p.id === presetSelect.value)?.rawFormat
   el<HTMLButtonElement>('btnFormatBin').hidden = !available
   if (!available && downloadFormat === 'bin') setDownloadFormat('png')
+  // This frame speaks neither OpenDisplay nor Gicisky, so its own upload takes their place
+  el<HTMLDivElement>('bloomin8Upload').hidden = !available
+  el<HTMLDivElement>('bleUpload').hidden = available
   setExportError(null)
 }
 
@@ -1686,6 +1690,7 @@ function updateExportButtons() {
   btnDownloadMain.disabled = !hasResult
   btnDownloadArrow.disabled = !hasResult
   btnDownloadZip.disabled = !hasResult || images.length < 2
+  btnSendBloomin8.disabled = !hasResult || !navigator.bluetooth || bloomin8Sending
   const supported = bleProtocol === 'opendisplay'
     ? bleIsSupported(paletteGroupId)
     : giciskyIsSupported(paletteGroupId)
@@ -1712,6 +1717,62 @@ btnDownloadMain.addEventListener('click', async () => {
     }
   } else {
     downloadBlob(await imageDataToBlob(rotated, downloadFormat === 'png-compact'), stripExt(img.name) + '_dithered.png')
+  }
+})
+
+const btnSendBloomin8 = el<HTMLButtonElement>('btnSendBloomin8')
+let bloomin8Frame: Bloomin8Frame | null = null
+let bloomin8Sending = false
+
+const BLOOMIN8_STEPS: Record<Bloomin8Step, string> = {
+  checking: 'Checking if the frame is awake…',
+  waking: 'Waking the frame over Bluetooth…',
+  wifi: 'Waiting for the frame’s Wi-Fi. Allow local network access if the browser asks…',
+  sending: 'Sending the image…',
+}
+
+function setBloomin8Status(text: string, state: 'idle' | 'ok' | 'error' = 'idle') {
+  el<HTMLSpanElement>('bloomin8StatusText').textContent = text
+  const status = el<HTMLParagraphElement>('bloomin8Status')
+  status.classList.toggle('connected', state === 'ok')
+  status.classList.toggle('error', state === 'error')
+}
+
+setBloomin8Status(navigator.bluetooth
+  ? 'Wakes the frame over Bluetooth, then sends over Wi-Fi.'
+  : 'Sending needs Chrome or Edge. In other browsers, download the BIN file.')
+
+btnSendBloomin8.addEventListener('click', async () => {
+  const img = images.find(i => i.id === activeId)
+  if (!img?.ideal || bloomin8Sending) return
+  // Taken now: the image on screen can change while the frame wakes up
+  const rotated = applyRotationToImageData(img.ideal)
+  bloomin8Sending = true
+  updateExportButtons()
+  try {
+    const { requestFrame, sendToFrame } = await import('./ble/bloomin8')
+    const { encodeEl285tw2 } = await import('./export/el285tw2')
+    const data = encodeEl285tw2(rotated)
+    if (!bloomin8Frame) {
+      setBloomin8Status('Choose your frame in the browser’s list…')
+      bloomin8Frame = await requestFrame()
+    }
+    const confirmed = await sendToFrame(bloomin8Frame, data, step => setBloomin8Status(BLOOMIN8_STEPS[step]))
+    setBloomin8Status(confirmed
+      ? 'Sent. The frame accepted the image and should refresh now.'
+      : 'Sent. The frame answered, but the browser can’t see whether it accepted the image: check its screen.', 'ok')
+  } catch (err: unknown) {
+    if (isChooserCancel(err) && !bloomin8Frame) {
+      setBloomin8Status('No frame chosen.')
+    } else {
+      console.error('Bloomin8 upload failed:', err)
+      // Forget the frame, so the next try can choose another one
+      bloomin8Frame = null
+      setBloomin8Status(errorMessage(err), 'error')
+    }
+  } finally {
+    bloomin8Sending = false
+    updateExportButtons()
   }
 })
 
