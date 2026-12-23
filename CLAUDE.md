@@ -111,6 +111,7 @@ src/
 │   ├── opendisplay-pipe.ts    # PIPE_WRITE sliding-window sender
 │   ├── opendisplay-crypto.ts  # AES-CMAC / AES-CCM, and the firmware 2.x auth handshake + envelope
 │   ├── opendisplay-sec2.ts    # Firmware 3.x encryption (SEC2): status, session handshake, sealed records
+│   ├── bloomin8.ts            # Bloomin8 28.5": wake over BLE, then upload the .bin over Wi-Fi
 │   └── gicisky.ts             # Gicisky BLE upload: isSupported(), encodeImage(), connectDevice(), sendImage()
 ├── export/
 │   ├── png.ts                 # encodePng(): PNG bytes straight from ImageData (no canvas), see "Export encoding"
@@ -428,9 +429,22 @@ The **input** side still goes through a canvas (`loadFiles()` and `resizeForPrev
 
 - **The codes are not OpenDisplay's:** black 1, white 2, yellow 3, red 4, orange 5, blue 6, green 7, cyan 8, yellow-green 9, teal A, dark-blue B, light-blue C, deep-red D, pink E. `0x0` leaves the pixel as it was in the previous image.
 - **Colours must match exactly;** an unknown colour or wrong size fails with a message under the export buttons (`#exportError`) instead of a nearest-colour guess.
-- **No upload from the app:** the site is HTTPS, the frame only offers plain HTTP on the local network, which browsers will probably block. Send the file with the frame awake: `curl -F "dithered_image=@image.bin;type=application/octet-stream" "http://<frame-ip>/image/dataUpload?filename=image.bin"`. A 200 means accepted, not refreshed. The normal `/upload` takes JPEG and is wrong for dithered images.
+- **By hand,** with the frame awake: `curl -F "dithered_image=@image.bin;type=application/octet-stream" "http://<frame-ip>/image/dataUpload?filename=image.bin"`. A 200 means accepted, not refreshed. The normal `/upload` takes JPEG and is wrong for dithered images. The app can also send it itself, see "Bloomin8 upload".
 - **Confirmed on the frame** (Guy, 2026-12-23): `.bin` files exported by the app display (a flower image). Not recorded yet: which way up landscape images land (the app turns them 270° clockwise), and how 14-colour dithering looks next to 6-colour.
 - Home Assistant can send the file too, waking the frame over Bluetooth first: [balloob/bloomin8-home-assistant](https://github.com/balloob/bloomin8-home-assistant), Library menu → *Show pre-dithered file…*, or the `upload_dithered_image_data` action (base64). It posts to the same endpoint (from its code, not tried). Its normal photo upload re-encodes to JPEG and the frame dithers again, so don't use that for dithered images.
+
+### Bloomin8 upload
+
+**↑ Send to Bloomin8** (`#bloomin8Upload`, replaces the BLE upload controls for presets with `rawFormat`) wakes the frame over Bluetooth and sends the `.bin` over Wi-Fi (`src/ble/bloomin8.ts`). **Not tried on a real frame yet**; protocol taken from the code of [balloob/bloomin8-home-assistant](https://github.com/balloob/bloomin8-home-assistant).
+
+1. If the frame was used earlier in this page session, `GET /state` at its last IP: an answer skips Bluetooth.
+2. Otherwise connect over Bluetooth (chooser filter: manufacturer `0x013F` with `BATT` at byte 6), wake it (`0xF001` ← `01`, then `00`), and ask for its IP (`{"cmd":"getInfo"}\r\n` to `0xFFF2`, JSON lines back on `0xFFF1`, `data.sip`) until Wi-Fi is up.
+3. Poll `/state` until it answers, then `POST /image/dataUpload`. Never retried: the file may have arrived.
+
+- **Plain HTTP from an HTTPS page** works only in browsers with Local Network Access (Chrome/Edge 142+): a private IP *literal* is exempt from mixed-content blocking, after a permission prompt. Hence the IP from Bluetooth, and the RFC 1918 check. Aborting a request closes the prompt, so the first one waits 90 s.
+- **CORS:** unknown whether the frame sends CORS headers. If `/state` isn't readable the upload uses `no-cors`: it arrives the same, but the page can't see the status, and the message says so.
+- **No sleep command afterwards:** the Home Assistant integration doesn't send one either; the frame sleeps after its own idle time, and sleeping right away could cut off the refresh.
+- Checked in Chromium 159 with a fake frame and scripted Bluetooth (page treated as public, frame as local): with and without CORS, refused, dropped connection, permission denied, asleep and awake; the uploaded bytes equal the `.bin` export.
 
 ### Rotation
 

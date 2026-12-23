@@ -22,7 +22,7 @@ This app is an experiment to find the optimal dithering algorithm and settings f
 - **Auto Tune** — one click applies the Pre-DBS preset and runs a 10-pass DBS refine
 - **Color space control** — dither in RGB, CIELAB, OKLab, or OKLab chroma-aware; independently choose error diffusion space and nearest-color distance space
 - **Zoom / pan** — click the preview canvas to zoom to 1:1 pixels and drag to pan the full image
-- **Export** — downloads a PNG or BMP sized exactly to the display, using ideal palette colors; rotation is applied before export. For the Bloomin8 28.5" also a raw `.bin` the frame can display directly (send it with its `/image/dataUpload` API)
+- **Export** — downloads a PNG or BMP sized exactly to the display, using ideal palette colors; rotation is applied before export. For the Bloomin8 28.5" also a raw `.bin` the frame can display directly (send it with its `/image/dataUpload` API), or **Send to Bloomin8**, which wakes the frame over Bluetooth and sends the image over Wi-Fi (Chrome or Edge 142+)
 - **OpenDisplay upload** — send the dithered image directly to an [OpenDisplay](https://opendisplay.org/) device over Web Bluetooth. Requires Chrome or Edge. Preliminary support for Gicisky/Picksmart ESL also added (but only tested on 7.5" tag)
 
 Read the blog for more information: https://style.oversubstance.net/2026/06/dithering-is-obsolete-except-when-it-isnt-creating-opendithering/
