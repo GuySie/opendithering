@@ -1,4 +1,4 @@
-// Render a panel-sized PNG the way the app's DBS route does (edit → panel mapping → Dizzy draft → DBS), for
+// Render a panel-sized PNG the way the app's DBS route does (edit → panel mapping → draft → DBS), for
 // A/B comparisons of DBS variants on the panel. Node via tsx:
 //
 //   npx tsx scripts/genab.mts IN.png OUT.png [--search strips|raster] [--linear] [--distance CM]

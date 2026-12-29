@@ -52,8 +52,11 @@ export function runPipeline(input: PipelineInput): PipelineResult {
 // Edit (the user's taste, on the full-range photo) → Panel mapping (automatic, from the calibration) →
 // one target. A fast error-diffusion draft of that target is the live preview and DBS's starting point.
 
-/** The draft's dithering: Dizzy in OKLab, as Pre-DBS used (only the dithering fields are read). */
-export const DBS_DRAFT_SETTINGS: ProcessingSettings = PRE_DBS_PRESET
+/**
+ * The draft's dithering: Floyd-Steinberg in OKLab (only the dithering fields are read). Pre-DBS used Dizzy,
+ * which takes about four times as long per update; DBS ends in the same place from either.
+ */
+export const DBS_DRAFT_SETTINGS: ProcessingSettings = { ...PRE_DBS_PRESET, ditherAlgorithm: 'floyd-steinberg' }
 
 export interface DbsPipelineInput extends Omit<PipelineInput, 'settings'> {
   edit: EditSettings
