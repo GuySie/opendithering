@@ -10,9 +10,52 @@ npm run dev       # dev server at http://localhost:5173
 npm run build     # type-check + production build into dist/
 npm run preview   # serve the dist/ build locally
 npm run bench     # S-CIELAB benchmark of all algorithms + DBS (see "Benchmark" below)
+npm run check:routes  # Quick dither output unchanged + DBS route invariants (see "Two routes")
 ```
 
 ## Architecture
+
+### Two routes: Quick dither and DBS render
+
+The app has two separate pipelines ("routes"), chosen with the switch at the top of the settings (`#routeSwitch`, state `route: 'quick' | 'dbs'` in `main.ts`, remembered in `localStorage.route`; first visit: Quick). Upload, Display and Export are shared; everything in between (`#routeQuick` / `#routeDbs` in `index.html`) belongs to one route and is replaced as a whole. The accent colour follows the route (`body[data-route]` in `style.css`: blue / teal).
+
+- **Quick dither** — adjustments → error diffusion, live: the pipeline described under "Processing pipeline" (`runPipeline`), with the presets that match aitjcize. It has **no DBS** any more: Refine, Auto Tune, Highlight lift and the Pre-DBS preset button were removed from it. Its output is frozen: `npm run check:routes` compares every preset's target and dithered output with hashes recorded before the split.
+- **DBS render** — a pipeline built for DBS (`prepareDbs` / `draftDbs` / `buildDbsTarget` in `pipeline.ts`): resize → **Edit** (`applyEdit`, `src/processing/edit.ts`) → **Panel mapping** (`applyPanelMapping`, `src/processing/panelmap.ts`) → one target → draft dither (Dizzy, `DBS_DRAFT_SETTINGS`) → **Render (DBS)**. See "DBS render route" below.
+
+Why two: DBS reproduces its target faithfully, so it needs a target that is exactly what the panel should show, while Quick's controls partly compensate for error diffusion's losses (see "Pre-DBS"). The old Auto Tune applied the Pre-DBS preset and so threw away whatever the user had set (exposure, contrast…); there was no way to edit a photo *and* have DBS work towards that edit.
+
+**State.** Quick's settings are the global `settings` (`ProcessingSettings`). The DBS route has a per-image `img.edit` (`EditSettings`) and one global `panelMap` (`PanelMapSettings`). An image's live result (`dithered`, `ideal`, `target`, `edited`, `refined`) is the current route's; `setRoute()` puts it aside in `img.saved[route]` and restores the other route's, so switching to compare costs nothing and a finished render stays finished. `invalidateRoute()` drops the current route's results (its own settings changed); `invalidateAll()` also drops the saved ones (something both depend on changed: panel, size, palette, calibration, resize mode, crop). Switching route cancels a running render.
+
+**Never export a draft.** In the DBS route the preview is a draft until rendered (`#renderBadge`: Draft / Rendered). `ensureFinal(img)` renders first if needed (or waits for that image's running render); PNG/BMP/.bin download, BLE upload and Send to Bloomin8 all go through it, and ZIP renders every image one after the other (button shows `Rendering k/n… (cancel)`; a second click, or a cancelled/failed render, stops without a file). Web Bluetooth's chooser needs the click, so uploads connect first, render, then check the link again (`ensureBleConnection()`; a remembered device reconnects without the chooser, since a render can outlast the firmware's 120 s idle drop). The download button also cancels its own render on a second click.
+
+### DBS render route
+
+**Edit** (section "3. Edit photo"; `EditSettings`, neutral = `NEUTRAL_EDIT`; per image; *Apply to all images* copies the active image's edit). Runs on the full-range photo in **float linear RGB** (`Float32Array`, 3 per pixel; `imageToLinear`), before anything panel-specific, so it means the same on every panel and is the reference DBS works towards. A neutral edit is skipped and leaves the photo bit-identical. Order in `applyEdit`:
+1. **Temperature / Tint** (−1…1): ±0.5 stop on R vs B, ±0.35 stop on G, normalised to keep luminance.
+2. **Exposure** (−2…2 stops): linear gain; above 0 highlights roll off (`shoulder()`: knee at 0.5, white stays white) instead of clipping.
+3. **Brightness, Contrast, Shadows** (−1…1): one tone curve on v = ∛Y (`toneCurve()`, a LUT; brightness = gamma `v^(2^−b)`, contrast = blend with an S-curve around mid grey, shadows = `v + s·0.8·v(1−v)²`). It always runs 0 → 0 and 1 → 1 and rises, so black and white are kept. Colours follow by scaling RGB with `newY/Y`.
+4. **Clarity** (−1…1): midtone-weighted (`4v(1−v)`) local contrast on v, two box-blur passes, radius 0.4% of the short side (min 2 px). 1% (12 px at 1200×1600) drew visible halos on flat illustrations.
+5. **Saturation** (0…2): OKLab chroma scale; a result outside sRGB is pulled back towards its own grey.
+
+Anything pushed above 1 goes through `fit()`: the luminance gives up √ of the excess and the rest desaturates towards grey. Keeping the luminance and only desaturating washed saturated colours to white at +1 stop. `check:routes` runs every slider at both ends (alone and all together) and requires values in [0, 1].
+
+**Panel mapping** (section "4. Panel mapping"; `PanelMapSettings`, defaults `DEFAULT_PANEL_MAP`; automatic from the calibration, shared by all images). `applyPanelMapping` works in float and rounds to 8 bits once:
+1. Bradford adaptation to the panel white (`mapping: 'whitepoint'`, default; `'luminance'` = brightness only, `'off'` = none) and compression into the panel's `[black_Y, white_Y]` — the same arithmetic as `mapToPanelWhitePoint`.
+2. **Limit shadow tint** (`capShadowChroma` + `shadowChromaStrength` 0.25), via the same `liftLinear` as Quick's (see "Shadow chroma cap").
+3. **Highlight lift** (default 0.5, tolerance 0.025; `makeHighlightLift`/`highlightLiftWeight` in `tone.ts`, shared with `applyHighlightLift`). It is now part of the target, so the draft and the *Panel target* view show it too.
+4. **Gamut mapping** (closest colour), **last**.
+
+These are the values the old Auto Tune used (Pre-DBS preset + lift 0.5), with two differences: no 8-bit rounding between the steps, and gamut mapping after the lift instead of before it. The old order lifted colours that had just been mapped onto the gamut's boundary back out of it. Six illustrations at 1200×1600, guysie 7.09", neutral edit: target pixels **outside the gamut 0.08–7.11% (old) → 0.00% (new)** on all six; the targets otherwise differ by at most 3–9 per channel (mean OKLab ΔE×100 0.002–0.263). `check:routes` asserts 0 pixels outside the gamut and that source white lands exactly on the panel's measured white. End to end (mermaid illustration, mixing model, 25 cm, 10 passes, `genab.mts` with and without `--pre-dbs`): the render's ink shares are within 0.25 points per ink (black 21.6 → 21.7%, white 25.5 → 25.6%, blue 11.9 → 11.7%), the share of differing neighbours 56.9% both, final E 162,792 vs 163,220; 52% of pixels differ in position, as expected from a path-dependent search on a slightly different target. So with a neutral edit the route gives what Auto Tune gave. **Not yet seen on the panel.**
+
+**Views.** The left pane shows the *Edited* photo or the *Panel target* (`#leftViewToggle`, `leftView`); the right pane the draft or the render. Processing is staged (`processImage` with `staged`): edit + mapping first (~0.6 s for 1200×1600 in headless Chromium on a 4-core VM), the left pane updates, then the draft dither (~3.5 s; Dizzy is most of it). A run that has been superseded by a newer slider change skips its draft (`processGen`).
+
+**Render** (section "5. Render"; `startRefine(maxPasses, img)`): DBS from the draft towards `img.target` as is (no copy, no extra lift), with the Passes / Viewing distance / Panel PPI / mixing settings under *Render settings*. Described under "Colour DBS refine" below, which predates the routes: where that section says the highlight lift is applied to a copy of the target just before Refine, that is now step 3 of Panel mapping.
+
+**Debug panel** (`#debugDbs`): draft vs DBS against the edited photo in the panel's range without lift or gamut mapping (`applyPanelMapping` with `highlightLift: 0, gamutMapping: false`), no longer `buildTuneReference`.
+
+**Not built (yet):** per-hue saturation in Edit, automatic exposure, "look" presets for this route, a crop-independent edit preview. Open: the draft algorithm. Dizzy takes ~3 s per 1200×1600 update here, Floyd-Steinberg ~0.7 s (Node, same VM); Dizzy was kept because it is the start DBS was tuned and judged from.
+
+**Scripts.** `scripts/genab.mts` renders the DBS route by default (`--edit '{"exposure":0.5}'` for an edit; `--pre-dbs` for the old Auto Tune pipeline, to compare). `scripts/route-check.mts` = `npm run check:routes`; `--update` rewrites `scripts/fixtures/route-hashes.json` after a deliberate change.
 
 ### Key concept: dual-palette system
 
@@ -42,9 +85,9 @@ To add a calibration variant to an existing palette, add another `Palette` entry
 
 **Lab-sourced variants:** when a measurement originates as CIELAB (colorimeter or datasheet), record it in the optional `measuredLab` field (`[L*, a*, b*]`, D65/2°, absolute — no white normalisation). The registry derives `measured` sRGB from it at registration via `labToRgb()` in `src/processing/colorspace.ts`, so all Lab-sourced variants share one canonical conversion; the `measured` value written in the file is just a readable cache of that derivation. Variants measured directly in RGB omit `measuredLab`.
 
-### Processing pipeline (order matters)
+### Processing pipeline (Quick dither route; order matters)
 
-Implemented in `src/processing/pipeline.ts`:
+Implemented in `src/processing/pipeline.ts` (`runPipeline`). The DBS render route has its own, see "DBS render route" above.
 
 1. **Resize** — cover / contain / stretch / none (`src/processing/resize.ts`)
 2. **Clarity** — midtone-weighted unsharp mask (`applyClarity` in `src/processing/tone.ts`); weight peaks at 50% grey and fades at black/white so quantised extremes are unaffected; positive = sharpen, negative = blur; applied before DRC so tone compression doesn't amplify sharpening artefacts
@@ -60,7 +103,7 @@ Implemented in `src/processing/pipeline.ts`:
 
 Steps 1.5–7.5 are `applyAdjustments(img, palette, settings)` and step 8 (incl. Expand palette) is `ditherStep(img, palette, settings)`, both exported so the benchmark runs the exact same code without the canvas-dependent resize. `runPipeline` also returns `target` — the adjusted image just before dithering — which is what DBS refine optimises towards.
 
-The **Balanced**, **Vivid**, and **Soft** presets match the corresponding presets in `aitjcize/esp32-photoframe` `@aitjcize/epaper-image-convert` exactly (tone mapping, algorithm, and color method). The **Grayscale** preset diverges intentionally: aitjcize uses `scurve` + LAB + floyd-steinberg; OpenDithering uses `contrast` + OKLab + Dizzy. The **Pre-DBS** preset (`PRE_DBS_PRESET`, id `predbs`) is OpenDithering's own: Balanced with `drcMode: 'whitepoint'`, `toneMode: 'contrast'` at 1.0 (no curve), saturation 1.0, `ditherAlgorithm: 'dizzy'` (the error-diffusion result DBS refines from) and `gamutMapping: true` with `gamutMappingMethod: 'nearest'` (closest colour: removes out-of-gamut edge halos while keeping DBS's saturation) and `capShadowChroma: true` at the default strength 0.25 (the lift to the panel's black would otherwise turn invisible tints in near-blacks into colour: a near-black sky became 65% blue ink, see "Shadow chroma cap") — a neutral starting point for DBS refine. DBS reproduces its target faithfully (it compares against the adjusted target, not the source), so settings that mainly compensated for error diffusion's losses — Balanced's 1.3 saturation, Color-tune/Hue-tune — over-saturate under DBS, and boosting colours the panel can't show only adds out-of-gamut error (edge halos). Saturation and contrast are left to add to taste.
+The **Balanced**, **Vivid**, and **Soft** presets match the corresponding presets in `aitjcize/esp32-photoframe` `@aitjcize/epaper-image-convert` exactly (tone mapping, algorithm, and color method). The **Grayscale** preset diverges intentionally: aitjcize uses `scurve` + LAB + floyd-steinberg; OpenDithering uses `contrast` + OKLab + Dizzy. The **Pre-DBS** preset (`PRE_DBS_PRESET`, id `predbs`) is no longer a button: the DBS render route replaced it (its values live on as `DEFAULT_PANEL_MAP` and, for the draft dither, `DBS_DRAFT_SETTINGS`), and the benchmark and scripts still use it. It was OpenDithering's own: Balanced with `drcMode: 'whitepoint'`, `toneMode: 'contrast'` at 1.0 (no curve), saturation 1.0, `ditherAlgorithm: 'dizzy'` (the error-diffusion result DBS refines from) and `gamutMapping: true` with `gamutMappingMethod: 'nearest'` (closest colour: removes out-of-gamut edge halos while keeping DBS's saturation) and `capShadowChroma: true` at the default strength 0.25 (the lift to the panel's black would otherwise turn invisible tints in near-blacks into colour: a near-black sky became 65% blue ink, see "Shadow chroma cap") — a neutral starting point for DBS refine. DBS reproduces its target faithfully (it compares against the adjusted target, not the source), so settings that mainly compensated for error diffusion's losses — Balanced's 1.3 saturation, Color-tune/Hue-tune — over-saturate under DBS, and boosting colours the panel can't show only adds out-of-gamut error (edge halos). Saturation and contrast are left to add to taste.
 
 ### File structure
 
@@ -100,7 +143,9 @@ src/
 │   ├── colorspace.ts          # sRGB↔linear, RGB→L*a*b*, RGB→OKLab, deltaE_rgb/lab/oklab, rec709Luminance
 │   ├── tone.ts                # compressDynamicRange, applyToneMapping, applySaturation, applyHueSatBands, applyExposure, applyChannelGains, applyClarity, boxBlur
 │   ├── resize.ts              # resizeImage (cover/contain/stretch/none)
-│   ├── pipeline.ts            # runPipeline() — orchestrates all steps, returns {measured, ideal, target}
+│   ├── pipeline.ts            # runPipeline() (Quick route) and prepareDbs()/draftDbs()/buildDbsTarget() (DBS route) — return {measured, ideal, target}
+│   ├── edit.ts                # DBS route, stage 1: applyEdit() on float linear RGB (white balance, exposure, tone curve, clarity, saturation), imageToLinear(), linearToSrgb8()
+│   ├── panelmap.ts            # DBS route, stage 2: applyPanelMapping() — white point + range, shadow tint limit, highlight lift, gamut mapping last
 │   ├── gamut.ts               # buildGamut() / applyGamutMapping() — convex hull of the measured palette in linear RGB; maps out-of-gamut colours onto it (closest colour in YyCxCz, or towards grey)
 │   ├── colortune.ts           # colorTune() (not in UI) — optimizer for RGB channel gains; also the shared tuner/DBS-debug reference (buildTuneReference, imageStats, loss)
 │   ├── huetune.ts             # hueTune() (not in UI) — optimizer for per-hue saturation bands; evaluateHueBands() used by the DBS debug panel
@@ -121,7 +166,8 @@ src/
 └── style.css
 scripts/
 ├── benchmark.ts               # S-CIELAB benchmark (npm run bench), runs in Node via tsx
-├── genab.mts                  # Render a panel-sized PNG as Auto Tune would (Pre-DBS → lift → DBS), strips or raster search, mixing or linear; `split` joins two renders for a side-by-side panel A/B
+├── genab.mts                  # Render a panel-sized PNG as the DBS route does (edit → panel mapping → draft → DBS; `--pre-dbs` = the old Auto Tune pipeline), strips or raster search, mixing or linear; `split` joins two renders for a side-by-side panel A/B
+├── route-check.mts            # npm run check:routes: Quick output vs recorded hashes, DBS route invariants
 ├── sec2-check.mts             # npm run check:sec2: SEC2 against the spec's test vectors + connect/upload against a fake 2.x and 3.x device
 ├── seam-check.mts             # Per pass: do rows at strip boundaries deviate in ink mix / colour error from nearby rows? strips vs raster
 ├── crop-panel.py              # Cover-crop any image to panel size as PNG (uv script; input for genab.mts and the benchmark)
@@ -236,7 +282,9 @@ Implemented in `src/processing/huetune.ts`. `hueTune()` iteratively adjusts the 
 
 ### Colour DBS refine
 
-Direct Binary Search (Analoui & Allebach 1992; colour version per Agar & Allebach 2005) — an iterative optimiser, run on demand from the **Refine (DBS)** button in the Dithering section rather than from the algorithm dropdown (seconds per image, too slow for live preview). It starts from the currently shown error-diffusion result (`img.dithered`, mapped back to palette indices) and minimises perceived error against `img.target`.
+**Since the two routes, DBS only exists in the DBS render route** ("DBS render route" above): the button is **Render (DBS)**, the highlight lift is part of Panel mapping, and export/upload render first. The search itself is unchanged; the UI details below were written for the old single pipeline.
+
+Direct Binary Search (Analoui & Allebach 1992; colour version per Agar & Allebach 2005) — an iterative optimiser, run on demand from the **Render (DBS)** button rather than from the algorithm dropdown (seconds per image, too slow for live preview). It starts from the currently shown draft (`img.dithered`, mapped back to palette indices) and minimises perceived error against `img.target`.
 
 - **Colour space: YyCxCz** (Flohr, Kolpatzik & Allebach): `Yy = 116·Y`, `Cx = 500·(X/Xn − Y)`, `Cz = 200·(Y − Z/Zn)` from linear XYZ of the **measured** palette and the target. It must be linear: the eye averages *light*, so the blur only models what's seen when applied to linear values — OKLab/CIELAB are wrong here.
 - **Eye model:** one separable Gaussian per channel, narrow for luminance and wider for chrominance. σ comes from the Kolpatzik & Bouman exponential CSFs `exp(−α·f)` (luminance α = 1/(0.525·ln 11 + 3.91) ≈ 0.193 from the Näsänen model at 11 cd/m², chrominance α = 0.419 from Mullen; per Bouman's ECE 637 "Color Fidelity Metrics" notes; the luminance filter's angular dependence s(Θ) is ignored): `σ_px = (α/2π) / pixelAngleDeg`, with `pixelAngleDeg = (180/π)·(2.54/ppi)/distanceCm`. ≈1.07 / 2.33 px at 127 PPI, 40 cm.
@@ -292,9 +340,9 @@ Results (flat colours, Pre-DBS, 282 PPI): judged by the model, mean ΔE00 to tar
 
 Caveat: DBS minimises an eye-filtered error too, so S-CIELAB is structurally inclined to favour it (the two eye models differ, which reduces but doesn't remove the bias). The physical panel is the final judge.
 
-### Auto Tune
+### Auto Tune (removed, replaced by the DBS render route)
 
-The **Auto Tune** button (`btnAutoTune`, Tone section) applies the **Pre-DBS** preset, re-dithers immediately (clears the debounce timer and awaits `processActive()` so the refine starts from the Pre-DBS result), then sets the Highlight lift slider to `AUTO_TUNE_HIGHLIGHT_LIFT` = 50% (on the slider, so it stays visible and adjustable; presets still don't touch it) and runs DBS refine with a fixed `AUTO_TUNE_PASSES` = 10, independent of the Passes slider; viewing distance and PPI come from the DBS settings. Why 50%: with the tint check measured against the mode's neutral (see Highlight lift), seven illustrations at 1200×1600 gained 3–7 points of white ink in near-white and light-grey areas (snow 82% → 89%, cream deck 83% → 90%) with pale tints, skin, saturated colours and line art unchanged; pure white backgrounds were already 97–99% white ink from Panel white point. Refine is started through `startRefine(maxPasses)`, shared with the Refine (DBS) button, which returns a promise settling as `'done' | 'cancelled' | 'failed' | 'unavailable'` (cancellation via `cancelRefine()` settles it too), so Auto Tune restores its button whatever happens. Progress and cancel stay on the Refine (DBS) button; any settings change cancels the refine as usual. Not to be confused with the old Auto-tune below.
+The button is gone: the DBS render route's defaults (neutral edit, `DEFAULT_PANEL_MAP`, 10 passes) plus **Render (DBS)** do what it did, without resetting the user's settings. What it was, for the findings below: the **Auto Tune** button (`btnAutoTune`, Tone section) applied the **Pre-DBS** preset, re-dithers immediately (clears the debounce timer and awaits `processActive()` so the refine starts from the Pre-DBS result), then sets the Highlight lift slider to `AUTO_TUNE_HIGHLIGHT_LIFT` = 50% (on the slider, so it stays visible and adjustable; presets still don't touch it) and runs DBS refine with a fixed `AUTO_TUNE_PASSES` = 10, independent of the Passes slider; viewing distance and PPI come from the DBS settings. Why 50%: with the tint check measured against the mode's neutral (see Highlight lift), seven illustrations at 1200×1600 gained 3–7 points of white ink in near-white and light-grey areas (snow 82% → 89%, cream deck 83% → 90%) with pale tints, skin, saturated colours and line art unchanged; pure white backgrounds were already 97–99% white ink from Panel white point. Refine is started through `startRefine(maxPasses)`, shared with the Refine (DBS) button, which returns a promise settling as `'done' | 'cancelled' | 'failed' | 'unavailable'` (cancellation via `cancelRefine()` settles it too), so Auto Tune restores its button whatever happens. Progress and cancel stay on the Refine (DBS) button; any settings change cancels the refine as usual. Not to be confused with the old Auto-tune below.
 
 ### Color-tune, Hue-tune and Auto-tune (UI removed)
 
@@ -445,7 +493,7 @@ The **input** side still goes through a canvas (`loadFiles()` and `resizeForPrev
 
 ### Bloomin8 upload
 
-**↑ Send to Bloomin8** (`#bloomin8Upload`, replaces the BLE upload controls for presets with `rawFormat`) wakes the frame over Bluetooth and sends the `.bin` over Wi-Fi (`src/ble/bloomin8.ts`). **Works on the real frame with portrait photos** (Guy, 2026-12-23, `preview` build); landscape came out upside down with the app's usual 270° turn, so these presets use 90° (`quarterTurn`). Protocol taken from the code of [balloob/bloomin8-home-assistant](https://github.com/balloob/bloomin8-home-assistant).
+**↑ Send to Bloomin8** (`#bloomin8Upload`, replaces the BLE upload controls for presets with `rawFormat`) wakes the frame over Bluetooth and sends the `.bin` over Wi-Fi (`src/ble/bloomin8.ts`). **Works on the real frame**, portrait and landscape (Guy, 2026-12-23, `preview` build). Landscape came out upside down with the app's usual 270° turn, so these presets use 90° (`quarterTurn`). Protocol taken from the code of [balloob/bloomin8-home-assistant](https://github.com/balloob/bloomin8-home-assistant).
 
 1. If the frame was used earlier in this page session, `GET /state` at its last IP: an answer skips Bluetooth.
 2. Otherwise connect over Bluetooth (chooser filter: manufacturer `0x013F` with `BATT` at byte 6), wake it (`0xF001` ← `01`, then `00`), and ask for its IP (`{"cmd":"getInfo"}\r\n` to `0xFFF2`, JSON lines back on `0xFFF1`, `data.sip`) until Wi-Fi is up.

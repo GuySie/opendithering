@@ -58,6 +58,61 @@ header h1 { font-size: 1.1rem; font-weight: 700; letter-spacing: -0.02em; }
   overflow: hidden;
 }
 
+/* ── Routes ──
+   The accent colour follows the route, so the whole interface shows which one is active. */
+body[data-route="dbs"] {
+  --accent: #2fb594;
+  --accent-hover: #4fd0b0;
+}
+
+.route-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  overflow: hidden;
+  flex-shrink: 0;
+  position: sticky;
+  top: -1.25rem; /* the sidebar's padding: stays at its very top while the settings scroll */
+  z-index: 3;
+  background: var(--surface);
+  box-shadow: 0 0 0 4px var(--surface), 0 6px 8px -4px rgba(0, 0, 0, 0.5);
+}
+.route-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 0.55rem 0.4rem;
+  background: var(--surface2);
+  color: var(--text-muted);
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  transition: background 0.15s, color 0.15s;
+}
+.route-tab strong { font-size: 0.9rem; font-weight: 600; }
+.route-tab span { font-size: 0.68rem; opacity: 0.85; }
+.route-tab:hover:not(.active) { color: var(--text); }
+.route-tab.active { background: var(--accent); color: #fff; }
+
+/* Everything in here belongs to one route and is replaced as a whole by the switch */
+.route-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+  border-left: 2px solid var(--accent);
+  margin-left: -0.75rem;
+  padding-left: calc(0.75rem - 2px);
+}
+.route-body[hidden] { display: none; }
+.route-body .section h2 { color: var(--accent); }
+.route-hint { color: var(--text-muted); font-size: 0.78rem; margin: -0.5rem 0 0.75rem; }
+.edit-fields { border: none; min-width: 0; }
+.edit-fields:disabled { opacity: 0.45; }
+.edit-actions { margin-top: 0.875rem; flex-wrap: wrap; }
+.render-badge.rendered { border-color: var(--accent); color: var(--accent); }
+
 /* ── Sidebar ── */
 .sidebar {
   width: var(--sidebar-w);
@@ -439,6 +494,7 @@ select:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 1p
   border-radius: 4px;
   overflow: hidden;
 }
+.preview-toggle[hidden], .badge[hidden] { display: none; }
 .preview-toggle-btn {
   background: none;
   border: none;

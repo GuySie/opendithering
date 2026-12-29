@@ -1,8 +1,13 @@
-// Render a panel-sized PNG the way Auto Tune does (Pre-DBS → highlight lift → DBS refine), for A/B
-// comparisons of DBS variants on the panel. Node via tsx:
+// Render a panel-sized PNG the way the app's DBS route does (edit → panel mapping → Dizzy draft → DBS), for
+// A/B comparisons of DBS variants on the panel. Node via tsx:
 //
 //   npx tsx scripts/genab.mts IN.png OUT.png [--search strips|raster] [--linear] [--distance CM]
 //                                            [--passes 10] [--lift 0.5] [--palette spectra6-guysie-7in09]
+//                                            [--edit '{"exposure":0.5}'] [--pre-dbs]
+//
+// --edit takes EditSettings fields as JSON (default: the neutral edit). --pre-dbs renders the way Auto Tune
+// did before the routes (Pre-DBS preset, gamut mapping, then highlight lift on DBS's copy of the target),
+// to compare against.
 //   npx tsx scripts/genab.mts split LEFT.png RIGHT.png OUT.png     # left half of one, right half of the other
 //
 // IN.png must already be at panel size (scripts/crop-panel.py). OUT.png is in the firmware's ideal colours,
@@ -44,15 +49,15 @@ if (argv[0] === 'split') {
 }
 
 const opt = (name: string, def: string): string => { const i = argv.indexOf('--' + name); return i >= 0 ? argv[i + 1] : def }
-const flags = ['search', 'distance', 'passes', 'lift', 'palette']
+const flags = ['search', 'distance', 'passes', 'lift', 'palette', 'edit']
 const files = argv.filter((a, i) => !a.startsWith('--') && !flags.includes((argv[i - 1] ?? '').slice(2)))
 const [inFile, outFile] = files
 if (!inFile || !outFile) throw new Error('usage: genab.mts IN.png OUT.png [options] (see the header of this file)')
 
 const { getPalette } = await import('../src/palettes/index')
-const { applyAdjustments, ditherStep } = await import('../src/processing/pipeline')
+const { applyAdjustments, ditherStep, buildDbsTarget, draftDbs } = await import('../src/processing/pipeline')
 const { applyHighlightLift, HIGHLIGHT_TINT_TOLERANCE } = await import('../src/processing/tone')
-const { PRE_DBS_PRESET } = await import('../src/types')
+const { PRE_DBS_PRESET, NEUTRAL_EDIT, DEFAULT_PANEL_MAP } = await import('../src/types')
 const { dbsRefine, dbsRefineStrips, indicesFromMeasured } = await import('../src/dithering/dbs')
 
 const palette = getPalette(opt('palette', 'spectra6-guysie-7in09'))
@@ -61,11 +66,20 @@ const useMixing = !linear && !!palette.mixing
 const search = opt('search', 'strips')
 const png = readPng(inFile)
 const W = png.width, H = png.height
-const img = new ImageData(new Uint8ClampedArray(png.data), W, H)
+let img = new ImageData(new Uint8ClampedArray(png.data), W, H)
+const lift = parseFloat(opt('lift', '0.5'))
+const preDbs = argv.includes('--pre-dbs')
 
-applyAdjustments(img, palette, PRE_DBS_PRESET)
-const dithered = ditherStep(new ImageData(new Uint8ClampedArray(img.data), W, H), palette, PRE_DBS_PRESET)
-applyHighlightLift(img.data, palette, parseFloat(opt('lift', '0.5')), HIGHLIGHT_TINT_TOLERANCE, true)
+let dithered: ImageData
+if (preDbs) {
+  applyAdjustments(img, palette, PRE_DBS_PRESET)
+  dithered = ditherStep(new ImageData(new Uint8ClampedArray(img.data), W, H), palette, PRE_DBS_PRESET)
+  applyHighlightLift(img.data, palette, lift, HIGHLIGHT_TINT_TOLERANCE, true)
+} else {
+  const edit = { ...NEUTRAL_EDIT, ...JSON.parse(opt('edit', '{}')) }
+  img = buildDbsTarget(img, palette, edit, { ...DEFAULT_PANEL_MAP, highlightLift: lift }).target
+  dithered = draftDbs(img, palette).measured
+}
 const params = {
   viewingDistanceCm: parseFloat(opt('distance', useMixing ? '25' : '40')),
   ppi: Math.hypot(W, H) / 7.09,
@@ -86,7 +100,7 @@ for (let i = 0; i < W * H; i++) {
 }
 writeFileSync(outFile, PNG.sync.write(out))
 console.log(JSON.stringify({
-  out: outFile, search, mixing: useMixing, distanceCm: params.viewingDistanceCm, seconds: +(stats.ms / 1000).toFixed(1),
+  out: outFile, pipeline: preDbs ? 'pre-dbs' : 'dbs-route', search, mixing: useMixing, distanceCm: params.viewingDistanceCm, seconds: +(stats.ms / 1000).toFixed(1),
   passes: stats.passes, lastPassAccepted: stats.acceptedPerPass.at(-1), initialE: stats.initialE, finalE: stats.finalE,
   inks: Object.fromEntries(palette.colors.map((c, i) => [c.name, +(100 * counts[i] / (W * H)).toFixed(2)])),
   differingNeighbours: +(100 * differing / ((W - 1) * H + W * (H - 1))).toFixed(2),

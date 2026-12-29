@@ -1,4 +1,7 @@
-import type { ProcessingSettings, Palette, ResizeMode } from '../types'
+import type { ProcessingSettings, Palette, ResizeMode, EditSettings, PanelMapSettings } from '../types'
+import { PRE_DBS_PRESET } from '../types'
+import { imageToLinear, linearToImage, applyEdit, isNeutralEdit } from './edit'
+import { applyPanelMapping } from './panelmap'
 import { resizeImage } from './resize'
 import { compressDynamicRange, applyToneMapping, applySaturation, applyHueSatBands, applyExposure, applyChannelGains, applyClarity, mapToPanelWhitePoint } from './tone'
 import { getAlgorithm } from '../dithering/index'
@@ -43,6 +46,52 @@ export function runPipeline(input: PipelineInput): PipelineResult {
   const ideal = swapToIdeal(measured, palette)
 
   return { measured, ideal, target }
+}
+
+// ── DBS route ────────────────────────────────────────────────────────────
+// Edit (the user's taste, on the full-range photo) → Panel mapping (automatic, from the calibration) →
+// one target. A fast error-diffusion draft of that target is the live preview and DBS's starting point.
+
+/** The draft's dithering: Dizzy in OKLab, as Pre-DBS used (only the dithering fields are read). */
+export const DBS_DRAFT_SETTINGS: ProcessingSettings = PRE_DBS_PRESET
+
+export interface DbsPipelineInput extends Omit<PipelineInput, 'settings'> {
+  edit: EditSettings
+  panelMap: PanelMapSettings
+}
+
+export interface DbsPipelineResult extends PipelineResult {
+  /** The photo after the user's edit, before panel mapping (what the result should look like, panel aside) */
+  edited: ImageData
+}
+
+/** Stages 1 and 2 on an already resized image: the edited photo and the panel target. No canvas needed. */
+export function buildDbsTarget(resized: ImageData, palette: Palette, edit: EditSettings, panelMap: PanelMapSettings): { edited: ImageData; target: ImageData } {
+  const lin = imageToLinear(resized)
+  let edited = resized
+  if (!isNeutralEdit(edit)) {
+    applyEdit(lin, resized.width, resized.height, edit)
+    edited = linearToImage(lin, resized.width, resized.height)
+  }
+  return { edited, target: applyPanelMapping(lin, resized.width, resized.height, palette, panelMap) }
+}
+
+/** Resize, then stages 1 and 2: fast (no dithering), so the app can show the edit before the draft is ready. */
+export function prepareDbs(input: DbsPipelineInput): { edited: ImageData; target: ImageData } {
+  const { source, srcWidth, srcHeight, dstWidth, dstHeight, resizeMode, cropOffsetX, cropOffsetY, palette, edit, panelMap } = input
+  const resized = resizeImage(source, srcWidth, srcHeight, dstWidth, dstHeight, resizeMode, cropOffsetX, cropOffsetY)
+  return buildDbsTarget(resized, palette, edit, panelMap)
+}
+
+/** The draft: an error-diffusion dither of the panel target, the live preview and DBS's starting point. */
+export function draftDbs(target: ImageData, palette: Palette): { measured: ImageData; ideal: ImageData } {
+  const measured = ditherStep(new ImageData(new Uint8ClampedArray(target.data), target.width, target.height), palette, DBS_DRAFT_SETTINGS)
+  return { measured, ideal: swapToIdeal(measured, palette) }
+}
+
+export function runDbsPipeline(input: DbsPipelineInput): DbsPipelineResult {
+  const { edited, target } = prepareDbs(input)
+  return { ...draftDbs(target, input.palette), target, edited }
 }
 
 /** Step 8: dither the adjusted image with the selected algorithm (handles Expand palette). */

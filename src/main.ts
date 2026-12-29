@@ -1,12 +1,13 @@
-import type { ProcessingSettings, ResizeMode, PresetName, ImageFile } from './types'
-import { PRESETS, BALANCED_PRESET } from './types'
+import type { ProcessingSettings, ResizeMode, PresetName, ImageFile, Route, EditSettings, PanelMapSettings } from './types'
+import { PRESETS, BALANCED_PRESET, NEUTRAL_EDIT, DEFAULT_PANEL_MAP } from './types'
 import { DISPLAY_PRESETS, presetPpi } from './displays/presets'
 import { getAllPaletteGroups, getPaletteGroup, getPaletteVariant } from './palettes/index'
 import { getAllAlgorithms } from './dithering/index'
-import { runPipeline, swapToIdeal } from './processing/pipeline'
-import { applyHighlightLift, HIGHLIGHT_TINT_TOLERANCE } from './processing/tone'
+import { runPipeline, prepareDbs, draftDbs, swapToIdeal } from './processing/pipeline'
+import { imageToLinear, isNeutralEdit } from './processing/edit'
+import { applyPanelMapping } from './processing/panelmap'
 import { getCropWindow } from './processing/resize'
-import { buildTuneReference, imageStats, loss as colorTuneLoss } from './processing/colortune'
+import { imageStats, loss as colorTuneLoss } from './processing/colortune'
 import { evaluateHueBands, BAND_NAMES } from './processing/huetune'
 import { indicesFromMeasured, measuredFromIndices } from './dithering/dbs'
 import type { DbsStats } from './dithering/dbs'
@@ -26,7 +27,15 @@ import { downscaleLinear } from './processing/preview'
 
 let images: ImageFile[] = []
 let activeId: string | null = null
+// Two routes, chosen with the switch at the top of the settings. Quick dither is the classic pipeline
+// (adjustments → error diffusion, live); DBS render is Edit → Panel mapping → draft → DBS. Each has its
+// own settings and its own result per image; Upload, Display and Export are shared.
+let route: Route = localStorage.getItem('route') === 'dbs' ? 'dbs' : 'quick'
+// Quick route
 let settings: ProcessingSettings = { ...BALANCED_PRESET }
+// DBS route: the panel mapping is one set for all images (it follows from the panel); the edit is per image
+let panelMap: PanelMapSettings = { ...DEFAULT_PANEL_MAP }
+let leftView: 'edited' | 'target' = 'edited' // what the left preview shows in the DBS route
 let resizeMode: ResizeMode = 'cover'
 type OrientationMode = 'auto' | 'landscape' | 'portrait'
 let orientationMode: OrientationMode = 'auto'
@@ -40,7 +49,6 @@ let showIdealPreview = false
 // ProcessingSettings (presets don't reset it).
 let dbsViewingDistanceCm = 40
 let dbsPpi = 127
-let dbsHighlightLift = 0 // 0–1, near-white lift applied to the refine target only
 let dbsUseMixing = true // use the calibration's measured mixing model (Palette.mixing) in DBS refine, when it has one
 // With the mixing model, DBS has a reason to clump same-ink dots (fewer ink boundaries = less light lost), which
 // the 40 cm eye model underrates: on the panel the clumps showed as coarse grain. At 25 cm the sharper eye model
@@ -48,7 +56,6 @@ let dbsUseMixing = true // use the calibration's measured mixing model (Palette.
 const DBS_DISTANCE_DEFAULT = 40
 const DBS_DISTANCE_MIXING = 25
 let mixingDistanceApplied = false
-let dbsLiftTolerance = HIGHLIGHT_TINT_TOLERANCE // OKLab chroma at which the lift has faded out
 const DBS_DEFAULT_PASSES = 10
 let dbsMaxPasses = DBS_DEFAULT_PASSES // 1–30, upper bound on DBS passes (stops earlier if a pass changes nothing)
 let dbsRun: DbsPoolRun | null = null // the running refine (a pool of workers), if any
@@ -122,7 +129,8 @@ const procOverlay      = el<HTMLDivElement>('processingOverlay')
 const refineOverlay    = el<HTMLDivElement>('refineOverlay')
 const paletteBadge         = el<HTMLSpanElement>('paletteBadge')
 const ditheredPanelLabel   = el<HTMLSpanElement>('ditheredPanelLabel')
-const previewToggleBtns    = Array.from(document.querySelectorAll<HTMLButtonElement>('.preview-toggle-btn'))
+const previewToggleBtns    = Array.from(document.querySelectorAll<HTMLButtonElement>('#ditheredToggle .preview-toggle-btn'))
+const leftViewBtns         = Array.from(document.querySelectorAll<HTMLButtonElement>('#leftViewToggle .preview-toggle-btn'))
 const btnDownloadMain  = el<HTMLButtonElement>('btnDownloadMain')
 const btnDownloadArrow = el<HTMLButtonElement>('btnDownloadArrow')
 const splitDownloadMenu = el<HTMLDivElement>('splitDownloadMenu')
@@ -168,7 +176,6 @@ const drcModeSelect    = el<HTMLSelectElement>('drcModeSelect')
 const panelDrcMode     = el<HTMLDivElement>('panelDrcMode')
 const checkShadowChroma = el<HTMLInputElement>('checkShadowChroma')
 const rowShadowChromaStrength = el<HTMLDivElement>('rowShadowChromaStrength')
-const btnAutoTune      = el<HTMLButtonElement>('btnAutoTune')
 const debugDbs         = el<HTMLDivElement>('debugDbs')
 const btnRefineDbs     = el<HTMLButtonElement>('btnRefineDbs')
 
@@ -465,11 +472,12 @@ function activateImage(id: string) {
   if (applyOrientation()) invalidateAll()
   updateCropWidget()
 
-  showOriginal(img.original)
-
+  syncEditControls()
   if (img.dithered) {
-    showDithered(img.dithered)
+    refreshOriginalView()
+    refreshDitheredView()
   } else {
+    showOriginal(img.original)
     scheduleProcess()
   }
 
@@ -670,20 +678,96 @@ function showDithered(data: ImageData) {
   }
 }
 
+function activeImage(): ImageFile | undefined {
+  return images.find(i => i.id === activeId)
+}
+
 function refreshDitheredView() {
-  const img = images.find(i => i.id === activeId)
+  const img = activeImage()
   if (!img) return
   const data = showIdealPreview ? img.ideal : img.dithered
   if (data) showDithered(data)
   ditheredPanelLabel.textContent = showIdealPreview ? 'Export file' : 'As on device'
+  // DBS route: say whether this is the fast draft or the finished render
+  const badge = el<HTMLSpanElement>('renderBadge')
+  badge.hidden = route !== 'dbs'
+  badge.textContent = img.refined ? 'Rendered' : 'Draft'
+  badge.classList.toggle('rendered', !!img.refined)
+}
+
+/**
+ * The left preview: the resized source in the Quick route; in the DBS route the edited photo or the panel
+ * target (the Edited / Panel target toggle), once the image has been processed.
+ */
+function refreshOriginalView() {
+  const img = activeImage()
+  if (!img) return
+  if (route === 'dbs' && img.edited && img.target) {
+    putImageData(canvasOrig, leftView === 'target' ? img.target : img.edited)
+  } else {
+    putImageData(canvasOrig, resizeForPreview(img.original, displayWidth, displayHeight, resizeMode, img.cropOffsetX, img.cropOffsetY))
+  }
 }
 
 // ── Processing ─────────────────────────────────────────────────────────────
 
+// Counts scheduleProcess() calls, so a run that yields between its stages can tell it has been superseded
+let processGen = 0
+
 function scheduleProcess() {
   cancelRefine()
+  processGen++
   if (debounceTimer) clearTimeout(debounceTimer)
   debounceTimer = setTimeout(processActive, 120)
+}
+
+const twoFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+
+/** Drop an image's result in the current route. */
+function clearResult(img: ImageFile) {
+  img.dithered = null; img.refined = false; img.edited = undefined
+}
+
+/**
+ * Run the current route's pipeline on one image and store the result on it. The DBS route has two stages:
+ * the edited photo and panel target (fast), then the draft dither (seconds at 1200×1600). With `staged`,
+ * `onTarget` runs in between and the browser gets to paint, so an edit shows on the left before its draft is
+ * ready; if `isStale` then says a newer run is coming, the draft is skipped. Returns false in that case.
+ */
+async function processImage(img: ImageFile, staged?: { onTarget: () => void; isStale: () => boolean }): Promise<boolean> {
+  const palette = getPaletteVariant(paletteGroupId, calibrationVariantId)
+  const srcBitmap = await createImageBitmap(img.original)
+  const input = {
+    source: srcBitmap,
+    srcWidth: img.original.width,
+    srcHeight: img.original.height,
+    dstWidth: displayWidth,
+    dstHeight: displayHeight,
+    resizeMode,
+    cropOffsetX: img.cropOffsetX,
+    cropOffsetY: img.cropOffsetY,
+    palette,
+  }
+  img.refined = false
+  img.width = displayWidth
+  img.height = displayHeight
+  if (route === 'dbs') {
+    const { edited, target } = prepareDbs({ ...input, edit: img.edit ?? NEUTRAL_EDIT, panelMap })
+    srcBitmap.close()
+    img.edited = edited; img.target = target
+    if (staged) {
+      staged.onTarget()
+      await twoFrames()
+      if (staged.isStale()) return false
+    }
+    const r = draftDbs(target, palette)
+    img.dithered = r.measured; img.ideal = r.ideal
+  } else {
+    const r = runPipeline({ ...input, settings })
+    srcBitmap.close()
+    img.dithered = r.measured; img.ideal = r.ideal; img.target = r.target; img.edited = undefined
+  }
+  return true
 }
 
 async function processActive() {
@@ -694,36 +778,17 @@ async function processActive() {
   procOverlay.hidden = false
 
   // Double-rAF: first rAF exits, browser paints overlay visible, second rAF fires before pipeline runs
-  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+  await twoFrames()
 
-  const palette = getPaletteVariant(paletteGroupId, calibrationVariantId)
-  const srcBitmap = await createImageBitmap(img.original)
-
-  const result = runPipeline({
-    source: srcBitmap,
-    srcWidth: img.original.width,
-    srcHeight: img.original.height,
-    dstWidth: displayWidth,
-    dstHeight: displayHeight,
-    resizeMode,
-    cropOffsetX: img.cropOffsetX,
-    cropOffsetY: img.cropOffsetY,
-    palette,
-    settings,
+  const gen = processGen
+  const finished = await processImage(img, {
+    onTarget: () => { if (img.id === activeId) refreshOriginalView() },
+    isStale: () => gen !== processGen,
   })
-  srcBitmap.close()
+  if (!finished) return // settings changed again meanwhile: the run scheduled for that takes over
 
-  // Update original preview to show the resized version (so both panels match dimensions)
-  const resized = resizeForPreview(img.original, displayWidth, displayHeight, resizeMode, img.cropOffsetX, img.cropOffsetY)
-  putImageData(canvasOrig, resized)
-
-  img.dithered = result.measured
-  img.ideal = result.ideal
-  img.target = result.target
-  img.refined = false
-  img.width = displayWidth
-  img.height = displayHeight
-
+  // The left preview shows the resized version (so both panels match dimensions)
+  refreshOriginalView()
   refreshDitheredView()
   updateRefineButton()
   updatePaletteBadge()
@@ -877,7 +942,8 @@ document.addEventListener('mouseup', () => {
   if (!drag?.moved) return
   const img = images.find(i => i.id === drag.imgId)
   if (!img) return
-  img.dithered = null
+  clearResult(img)
+  img.saved = undefined // the other route's result shows the old crop
   if (img.id === activeId) scheduleProcess()
 })
 
@@ -970,7 +1036,7 @@ function setPreset(name: Exclude<PresetName, 'custom'>) {
   document.querySelectorAll('.preset-btn').forEach(b =>
     b.classList.toggle('active', (b as HTMLElement).dataset.preset === name)
   )
-  invalidateAll(); scheduleProcess()
+  invalidateRoute(); scheduleProcess()
 }
 
 function settingsMatchPreset(s: ProcessingSettings, preset: ProcessingSettings): boolean {
@@ -1053,7 +1119,7 @@ function sliderSetup(
     ;(settings as unknown as Record<string, number>)[key as string] = v
     valEl.textContent = v.toFixed(decimals)
     markCustomPreset()
-    invalidateAll(); scheduleProcess()
+    invalidateRoute(); scheduleProcess()
   })
 
   slider.addEventListener('dblclick', () => {
@@ -1061,7 +1127,7 @@ function sliderSetup(
     slider.value = String(Math.round(defaultVal * scale))
     ;(settings as unknown as Record<string, number>)[key as string] = defaultVal
     valEl.textContent = defaultVal.toFixed(decimals)
-    markCustomPreset(); invalidateAll(); scheduleProcess()
+    markCustomPreset(); invalidateRoute(); scheduleProcess()
   })
 
   makeValEditable(
@@ -1072,7 +1138,7 @@ function sliderSetup(
     v => {
       ;(settings as unknown as Record<string, number>)[key as string] = v
       slider.value = String(Math.round(v * scale))
-      markCustomPreset(); invalidateAll(); scheduleProcess()
+      markCustomPreset(); invalidateRoute(); scheduleProcess()
     },
   )
 }
@@ -1093,18 +1159,18 @@ HUE_BAND_NAMES.forEach((name, idx) => {
     const v = parseInt(slider.value) / 100
     settings.hueSatBands[idx] = v
     valEl.textContent = v.toFixed(2)
-    markCustomPreset(); invalidateAll(); scheduleProcess()
+    markCustomPreset(); invalidateRoute(); scheduleProcess()
   })
   slider.addEventListener('dblclick', () => {
     settings.hueSatBands[idx] = 1
     slider.value = '100'
     valEl.textContent = '1.00'
-    markCustomPreset(); invalidateAll(); scheduleProcess()
+    markCustomPreset(); invalidateRoute(); scheduleProcess()
   })
   makeValEditable(valEl, 0.25, 4.0, 2, v => {
     settings.hueSatBands[idx] = v
     slider.value = String(Math.round(v * 100))
-    markCustomPreset(); invalidateAll(); scheduleProcess()
+    markCustomPreset(); invalidateRoute(); scheduleProcess()
   })
 })
 sliderSetup('sliderContrast', 'valContrast', 100, 'contrast')
@@ -1116,115 +1182,115 @@ el<HTMLInputElement>('sliderDitherStrength').addEventListener('input', () => {
   const pct = parseInt(el<HTMLInputElement>('sliderDitherStrength').value)
   settings.ditherStrength = pct / 100
   el<HTMLSpanElement>('valDitherStrength').textContent = String(pct) + '%'
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 });
 el<HTMLInputElement>('sliderDitherStrength').addEventListener('dblclick', () => {
   const v = getResetDefaults().ditherStrength
   el<HTMLInputElement>('sliderDitherStrength').value = String(Math.round(v * 100))
   settings.ditherStrength = v
   el<HTMLSpanElement>('valDitherStrength').textContent = String(Math.round(v * 100)) + '%'
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 makeValEditable(el<HTMLSpanElement>('valDitherStrength'), 0, 100, 0, v => {
   el<HTMLInputElement>('sliderDitherStrength').value = String(Math.round(v))
   settings.ditherStrength = v / 100
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 }, v => String(Math.round(v)) + '%')
 
 el<HTMLInputElement>('sliderKnoxAlpha').addEventListener('input', () => {
   const pct = parseInt(el<HTMLInputElement>('sliderKnoxAlpha').value)
   settings.knoxAlpha = pct / 100
   el<HTMLSpanElement>('valKnoxAlpha').textContent = (pct / 100).toFixed(2)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 });
 el<HTMLInputElement>('sliderKnoxAlpha').addEventListener('dblclick', () => {
   const v = getResetDefaults().knoxAlpha
   el<HTMLInputElement>('sliderKnoxAlpha').value = String(Math.round(v * 100))
   settings.knoxAlpha = v
   el<HTMLSpanElement>('valKnoxAlpha').textContent = v.toFixed(2)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 makeValEditable(el<HTMLSpanElement>('valKnoxAlpha'), 0, 1, 2, v => {
   el<HTMLInputElement>('sliderKnoxAlpha').value = String(Math.round(v * 100))
   settings.knoxAlpha = v
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 el<HTMLInputElement>('sliderKnoxFringe').addEventListener('input', () => {
   const v = parseInt(el<HTMLInputElement>('sliderKnoxFringe').value)
   settings.knoxFringe = v / 100
   el<HTMLSpanElement>('valKnoxFringe').textContent = (v / 100).toFixed(2)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 });
 el<HTMLInputElement>('sliderKnoxFringe').addEventListener('dblclick', () => {
   const v = getResetDefaults().knoxFringe
   el<HTMLInputElement>('sliderKnoxFringe').value = String(Math.round(v * 100))
   settings.knoxFringe = v
   el<HTMLSpanElement>('valKnoxFringe').textContent = v.toFixed(2)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 makeValEditable(el<HTMLSpanElement>('valKnoxFringe'), 0, 0.15, 2, v => {
   el<HTMLInputElement>('sliderKnoxFringe').value = String(Math.round(v * 100))
   settings.knoxFringe = v
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 el<HTMLInputElement>('sliderKnoxEdge').addEventListener('input', () => {
   const v = parseInt(el<HTMLInputElement>('sliderKnoxEdge').value)
   settings.knoxEdgeSensitivity = v / 100
   el<HTMLSpanElement>('valKnoxEdge').textContent = (v / 100).toFixed(1)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 });
 el<HTMLInputElement>('sliderKnoxEdge').addEventListener('dblclick', () => {
   const v = getResetDefaults().knoxEdgeSensitivity
   el<HTMLInputElement>('sliderKnoxEdge').value = String(Math.round(v * 100))
   settings.knoxEdgeSensitivity = v
   el<HTMLSpanElement>('valKnoxEdge').textContent = v.toFixed(1)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 makeValEditable(el<HTMLSpanElement>('valKnoxEdge'), 0.5, 8, 1, v => {
   el<HTMLInputElement>('sliderKnoxEdge').value = String(Math.round(v * 100))
   settings.knoxEdgeSensitivity = v
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 el<HTMLInputElement>('sliderRiemersmaQueue').addEventListener('input', () => {
   const v = parseInt(el<HTMLInputElement>('sliderRiemersmaQueue').value)
   settings.riemersmaQueueSize = v
   el<HTMLSpanElement>('valRiemersmaQueue').textContent = String(v)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 });
 el<HTMLInputElement>('sliderRiemersmaQueue').addEventListener('dblclick', () => {
   const v = getResetDefaults().riemersmaQueueSize
   el<HTMLInputElement>('sliderRiemersmaQueue').value = String(v)
   settings.riemersmaQueueSize = v
   el<HTMLSpanElement>('valRiemersmaQueue').textContent = String(v)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 makeValEditable(el<HTMLSpanElement>('valRiemersmaQueue'), 4, 64, 0, v => {
   const snapped = Math.round(v / 4) * 4
   el<HTMLInputElement>('sliderRiemersmaQueue').value = String(snapped)
   settings.riemersmaQueueSize = snapped
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 }, v => String(Math.round(v / 4) * 4))
 
 el<HTMLInputElement>('sliderDizzyDiagonal').addEventListener('input', () => {
   const v = parseInt(el<HTMLInputElement>('sliderDizzyDiagonal').value)
   settings.dizzyDiagonalWeight = v / 100
   el<HTMLSpanElement>('valDizzyDiagonal').textContent = (v / 100).toFixed(2)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 });
 el<HTMLInputElement>('sliderDizzyDiagonal').addEventListener('dblclick', () => {
   const v = getResetDefaults().dizzyDiagonalWeight
   el<HTMLInputElement>('sliderDizzyDiagonal').value = String(Math.round(v * 100))
   settings.dizzyDiagonalWeight = v
   el<HTMLSpanElement>('valDizzyDiagonal').textContent = v.toFixed(2)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 makeValEditable(el<HTMLSpanElement>('valDizzyDiagonal'), 0, 1, 2, v => {
   el<HTMLInputElement>('sliderDizzyDiagonal').value = String(Math.round(v * 100))
   settings.dizzyDiagonalWeight = v
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 // DBS viewing geometry: only affects the next Refine, so no re-processing
@@ -1254,14 +1320,6 @@ el<HTMLInputElement>('sliderDbsPpi').addEventListener('input', () =>
   setDbsPpi(parseInt(el<HTMLInputElement>('sliderDbsPpi').value)))
 el<HTMLInputElement>('sliderDbsPpi').addEventListener('dblclick', () => applyPresetPpi(presetSelect.value) || setDbsPpi(127))
 makeValEditable(el<HTMLSpanElement>('valDbsPpi'), 50, 300, 0, v => setDbsPpi(Math.round(v)))
-function setDbsLift(pct: number) {
-  dbsHighlightLift = pct / 100
-  el<HTMLInputElement>('sliderDbsLift').value = String(pct)
-  el<HTMLSpanElement>('valDbsLift').textContent = `${pct}%`
-}
-el<HTMLInputElement>('sliderDbsLift').addEventListener('input', () =>
-  setDbsLift(parseInt(el<HTMLInputElement>('sliderDbsLift').value)))
-el<HTMLInputElement>('sliderDbsLift').addEventListener('dblclick', () => setDbsLift(0))
 el<HTMLInputElement>('checkDbsMixing').addEventListener('change', e => {
   dbsUseMixing = (e.target as HTMLInputElement).checked  // used by the next refine, like the other DBS settings
   syncMixingDistance()
@@ -1284,20 +1342,162 @@ el<HTMLInputElement>('sliderDbsPasses').addEventListener('input', () =>
 el<HTMLInputElement>('sliderDbsPasses').addEventListener('dblclick', () => setDbsPasses(DBS_DEFAULT_PASSES))
 makeValEditable(el<HTMLSpanElement>('valDbsPasses'), 1, 30, 0, v => setDbsPasses(Math.round(v)))
 
-function setDbsLiftTol(thousandths: number) {
-  dbsLiftTolerance = thousandths / 1000
-  el<HTMLInputElement>('sliderDbsLiftTol').value = String(thousandths)
-  el<HTMLSpanElement>('valDbsLiftTol').textContent = dbsLiftTolerance.toFixed(3)
+// ── DBS route: panel mapping (one set for all images) ─────────────────────
+
+const mapModeSelect        = el<HTMLSelectElement>('mapModeSelect')
+const checkMapShadowChroma = el<HTMLInputElement>('checkMapShadowChroma')
+const checkMapGamut        = el<HTMLInputElement>('checkMapGamut')
+
+function syncPanelMapControls() {
+  const liftPct = Math.round(panelMap.highlightLift * 100)
+  el<HTMLInputElement>('sliderDbsLift').value = String(liftPct)
+  el<HTMLSpanElement>('valDbsLift').textContent = `${liftPct}%`
+  el<HTMLInputElement>('sliderDbsLiftTol').value = String(Math.round(panelMap.liftTolerance * 1000))
+  el<HTMLSpanElement>('valDbsLiftTol').textContent = panelMap.liftTolerance.toFixed(3)
+  mapModeSelect.value = panelMap.mapping
+  checkMapShadowChroma.checked = panelMap.capShadowChroma
+  setSlider('sliderMapShadowStrength', 'valMapShadowStrength', panelMap.shadowChromaStrength * 100, panelMap.shadowChromaStrength)
+  checkMapGamut.checked = panelMap.gamutMapping
 }
+
+/** Change the panel mapping: every image's DBS-route result is stale. */
+function setPanelMap(change: Partial<PanelMapSettings>) {
+  panelMap = { ...panelMap, ...change }
+  syncPanelMapControls()
+  invalidateRoute(); scheduleProcess()
+}
+
+el<HTMLInputElement>('sliderDbsLift').addEventListener('input', () =>
+  setPanelMap({ highlightLift: parseInt(el<HTMLInputElement>('sliderDbsLift').value) / 100 }))
+el<HTMLInputElement>('sliderDbsLift').addEventListener('dblclick', () => setPanelMap({ highlightLift: DEFAULT_PANEL_MAP.highlightLift }))
+makeValEditable(el<HTMLSpanElement>('valDbsLift'), 0, 100, 0, v => setPanelMap({ highlightLift: Math.round(v) / 100 }), v => `${Math.round(v)}%`)
 el<HTMLInputElement>('sliderDbsLiftTol').addEventListener('input', () =>
-  setDbsLiftTol(parseInt(el<HTMLInputElement>('sliderDbsLiftTol').value)))
-el<HTMLInputElement>('sliderDbsLiftTol').addEventListener('dblclick', () => setDbsLiftTol(Math.round(HIGHLIGHT_TINT_TOLERANCE * 1000)))
-makeValEditable(el<HTMLSpanElement>('valDbsLiftTol'), 0, 0.08, 3, v => setDbsLiftTol(Math.round(v * 1000)))
-makeValEditable(el<HTMLSpanElement>('valDbsLift'), 0, 100, 0, v => setDbsLift(Math.round(v)), v => `${Math.round(v)}%`)
+  setPanelMap({ liftTolerance: parseInt(el<HTMLInputElement>('sliderDbsLiftTol').value) / 1000 }))
+el<HTMLInputElement>('sliderDbsLiftTol').addEventListener('dblclick', () => setPanelMap({ liftTolerance: DEFAULT_PANEL_MAP.liftTolerance }))
+makeValEditable(el<HTMLSpanElement>('valDbsLiftTol'), 0, 0.08, 3, v => setPanelMap({ liftTolerance: Math.round(v * 1000) / 1000 }))
+el<HTMLInputElement>('sliderMapShadowStrength').addEventListener('input', () =>
+  setPanelMap({ shadowChromaStrength: parseInt(el<HTMLInputElement>('sliderMapShadowStrength').value) / 100 }))
+el<HTMLInputElement>('sliderMapShadowStrength').addEventListener('dblclick', () => setPanelMap({ shadowChromaStrength: DEFAULT_PANEL_MAP.shadowChromaStrength }))
+makeValEditable(el<HTMLSpanElement>('valMapShadowStrength'), 0, 1, 2, v => setPanelMap({ shadowChromaStrength: v }))
+mapModeSelect.addEventListener('change', () => setPanelMap({ mapping: mapModeSelect.value as PanelMapSettings['mapping'] }))
+checkMapShadowChroma.addEventListener('change', () => setPanelMap({ capShadowChroma: checkMapShadowChroma.checked }))
+checkMapGamut.addEventListener('change', () => setPanelMap({ gamutMapping: checkMapGamut.checked }))
+el<HTMLButtonElement>('btnMapReset').addEventListener('click', () => setPanelMap(DEFAULT_PANEL_MAP))
+
+// ── DBS route: the edit (per image) ───────────────────────────────────────
+
+const editFields = el<HTMLFieldSetElement>('editFields')
+// [slider id suffix, setting, slider steps per unit]
+const EDIT_SLIDERS: [string, keyof EditSettings, number][] = [
+  ['Exposure', 'exposure', 100], ['Brightness', 'brightness', 100], ['Contrast', 'contrast', 100], ['Shadows', 'shadows', 100],
+  ['Temperature', 'temperature', 100], ['Tint', 'tint', 100], ['Saturation', 'saturation', 100], ['Clarity', 'clarity', 100],
+]
+
+/** Show the active image's edit on the sliders (they are disabled while no image is loaded). */
+function syncEditControls() {
+  const img = activeImage()
+  editFields.disabled = !img
+  const edit = img?.edit ?? NEUTRAL_EDIT
+  for (const [id, key, scale] of EDIT_SLIDERS) setSlider(`sliderEdit${id}`, `valEdit${id}`, edit[key] * scale, edit[key])
+  el<HTMLButtonElement>('btnEditReset').disabled = !img || isNeutralEdit(edit)
+  el<HTMLButtonElement>('btnEditCopyAll').hidden = images.length < 2
+}
+
+/** Change the active image's edit: only that image's result is stale. */
+function setEdit(change: Partial<EditSettings>) {
+  const img = activeImage()
+  if (!img) return
+  img.edit = { ...(img.edit ?? NEUTRAL_EDIT), ...change }
+  syncEditControls()
+  clearResult(img)
+  debugDbs.hidden = true
+  scheduleProcess()
+}
+
+for (const [id, key, scale] of EDIT_SLIDERS) {
+  const slider = el<HTMLInputElement>(`sliderEdit${id}`)
+  slider.addEventListener('input', () => setEdit({ [key]: parseInt(slider.value) / scale }))
+  slider.addEventListener('dblclick', () => setEdit({ [key]: NEUTRAL_EDIT[key] }))
+  makeValEditable(el<HTMLSpanElement>(`valEdit${id}`), parseInt(slider.min) / scale, parseInt(slider.max) / scale, 2, v => setEdit({ [key]: v }))
+}
+el<HTMLButtonElement>('btnEditReset').addEventListener('click', () => setEdit(NEUTRAL_EDIT))
+el<HTMLButtonElement>('btnEditCopyAll').addEventListener('click', () => {
+  const img = activeImage()
+  if (!img) return
+  cancelRefine()
+  for (const other of images) {
+    if (other === img) continue
+    other.edit = { ...(img.edit ?? NEUTRAL_EDIT) }
+    clearResult(other)
+  }
+  const btn = el<HTMLButtonElement>('btnEditCopyAll')
+  btn.textContent = '✓ Applied'
+  setTimeout(() => { btn.textContent = 'Apply to all images' }, 1500)
+})
+
+leftViewBtns.forEach(btn => {
+  btn.addEventListener('click', () => {
+    leftView = btn.dataset.view as typeof leftView
+    leftViewBtns.forEach(b => b.classList.toggle('active', b === btn))
+    refreshOriginalView()
+  })
+})
+
+// ── Route switch ──────────────────────────────────────────────────────────
+
+const routeTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('#routeSwitch .route-tab'))
+
+/** Show the current route's sections and labels. Everything between Display and Export belongs to one route. */
+function applyRouteUi() {
+  document.body.dataset.route = route // the accent colour follows the route (style.css)
+  el<HTMLDivElement>('routeQuick').hidden = route !== 'quick'
+  el<HTMLDivElement>('routeDbs').hidden = route !== 'dbs'
+  routeTabs.forEach(t => {
+    const on = t.dataset.route === route
+    t.classList.toggle('active', on)
+    t.setAttribute('aria-selected', String(on))
+  })
+  el<HTMLHeadingElement>('exportHeading').textContent = route === 'dbs' ? '6. Export' : '7. Export'
+  el<HTMLSpanElement>('originalPanelLabel').textContent = route === 'dbs' ? 'Photo' : 'Original'
+  el<HTMLDivElement>('leftViewToggle').hidden = route !== 'dbs'
+  el<HTMLSpanElement>('renderBadge').hidden = route !== 'dbs'
+  debugDbs.hidden = true
+  syncEditControls()
+  updateRefineButton()
+  updateExportButtons()
+}
+
+/**
+ * Switch route. Each image's result of the route being left is kept aside and the other route's last
+ * result is put back, so switching to compare costs nothing (a finished render stays finished) as long as
+ * nothing both routes depend on changed in between (invalidateAll drops the kept results).
+ */
+function setRoute(next: Route) {
+  if (next === route) return
+  cancelRefine()
+  if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null }
+  for (const img of images) {
+    const saved = img.saved ?? (img.saved = {})
+    saved[route] = img.dithered
+      ? { dithered: img.dithered, ideal: img.ideal, target: img.target, edited: img.edited, refined: img.refined }
+      : undefined
+    const back = saved[next]
+    img.dithered = back?.dithered ?? null
+    img.ideal = back?.ideal; img.target = back?.target; img.edited = back?.edited; img.refined = back?.refined ?? false
+  }
+  route = next
+  localStorage.setItem('route', route)
+  applyRouteUi()
+  const img = activeImage()
+  if (!img) return
+  if (img.dithered) { refreshOriginalView(); refreshDitheredView() } else scheduleProcess()
+}
+
+routeTabs.forEach(t => t.addEventListener('click', () => setRoute(t.dataset.route as Route)))
 
 drcModeSelect.addEventListener('change', () => {
   settings.drcMode = drcModeSelect.value as ProcessingSettings['drcMode']
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 sliderSetup('sliderShadowChromaStrength', 'valShadowChromaStrength', 100, 'shadowChromaStrength')
@@ -1305,20 +1505,20 @@ sliderSetup('sliderShadowChromaStrength', 'valShadowChromaStrength', 100, 'shado
 checkShadowChroma.addEventListener('change', () => {
   settings.capShadowChroma = checkShadowChroma.checked
   rowShadowChromaStrength.hidden = !settings.capShadowChroma
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 checkCDR.addEventListener('change', () => {
   settings.compressDynamicRange = checkCDR.checked
   panelDrcMode.hidden = !settings.compressDynamicRange
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 toneModeSelect.addEventListener('change', () => {
   settings.toneMode = toneModeSelect.value as 'contrast' | 'scurve'
   panelContrast.hidden = settings.toneMode !== 'contrast'
   panelScurve.hidden = settings.toneMode !== 'scurve'
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 algorithmSelect.addEventListener('change', () => {
@@ -1332,7 +1532,7 @@ algorithmSelect.addEventListener('change', () => {
   panelSerpentine.hidden     = !SERPENTINE_ALGORITHMS.has(settings.ditherAlgorithm)
   panelColorMatching.hidden  = isKnox
   panelLocalVariance.hidden  = isKnox
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 function applyColorPreset(value: string) {
@@ -1347,34 +1547,34 @@ function applyColorPreset(value: string) {
 
 colorPresetSel.addEventListener('change', () => {
   applyColorPreset(colorPresetSel.value)
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 serpentineCheck.addEventListener('change', () => {
   settings.serpentine = serpentineCheck.checked
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 localVarianceCheck.addEventListener('change', () => {
   settings.localVarianceDetection = localVarianceCheck.checked
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 gamutMappingCheck.addEventListener('change', () => {
   settings.gamutMapping = gamutMappingCheck.checked
   panelGamutBalance.hidden = !settings.gamutMapping
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 sliderSetup('sliderGamutBalance', 'valGamutBalance', 100, 'gamutMappingBalance')
 gamutMethodSelect.addEventListener('change', () => {
   settings.gamutMappingMethod = gamutMethodSelect.value as ProcessingSettings['gamutMappingMethod']
   rowGamutBalance.hidden = settings.gamutMappingMethod !== 'grey'
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 expandPaletteCheck.addEventListener('change', () => {
   settings.expandPalette = expandPaletteCheck.checked
-  markCustomPreset(); invalidateAll(); scheduleProcess()
+  markCustomPreset(); invalidateRoute(); scheduleProcess()
 })
 
 previewToggleBtns.forEach(btn => {
@@ -1460,10 +1660,17 @@ function setSlider(sliderId: string, valId: string, sliderVal: number, displayVa
 
 // ── Invalidation ──────────────────────────────────────────────────────────
 
-function invalidateAll() {
+/** A setting of the current route changed: its results are stale. The other route's saved results stay. */
+function invalidateRoute() {
   cancelRefine()
-  for (const img of images) { img.dithered = null; img.refined = false }
+  for (const img of images) clearResult(img)
   debugDbs.hidden = true
+}
+
+/** Something both routes depend on changed (display, calibration, resize): every result is stale. */
+function invalidateAll() {
+  invalidateRoute()
+  for (const img of images) img.saved = undefined
 }
 
 // ── DBS refine ────────────────────────────────────────────────────────────
@@ -1480,9 +1687,12 @@ function cancelRefine() {
 
 function updateRefineButton() {
   if (dbsRun) return // label is driven by progress messages while running
-  const img = images.find(i => i.id === activeId)
-  btnRefineDbs.disabled = !img?.dithered || !img.target
-  btnRefineDbs.textContent = img?.refined ? '✓ Refined (DBS)' : 'Refine (DBS)'
+  const img = activeImage()
+  btnRefineDbs.disabled = route !== 'dbs' || !img?.dithered || !img.target
+  btnRefineDbs.textContent = img?.refined ? '✓ Rendered' : 'Render (DBS)'
+  el<HTMLParagraphElement>('renderState').textContent = img?.refined
+    ? 'Rendered. Any change to the edit or the mapping goes back to the draft.'
+    : 'The preview is a fast draft. Render for the final result; export and upload render first.'
 }
 
 btnRefineDbs.addEventListener('click', () => {
@@ -1498,6 +1708,7 @@ function dbsWorkerCount(): number {
 
 type RefineOutcome = 'done' | 'cancelled' | 'failed' | 'unavailable'
 let settleRefine: ((outcome: RefineOutcome) => void) | null = null
+let refineOutcome: Promise<RefineOutcome> | null = null // of the render that is running, or ran last
 // Progress of the running refine, for the overlay on the dithered preview
 let refineProgress: { imageId: string; pass: number; maxPasses: number; fraction: number } | null = null
 
@@ -1507,34 +1718,33 @@ function updateRefineOverlay() {
   refineOverlay.hidden = !p || p.imageId !== activeId
   if (!p) return
   el<HTMLDivElement>('refineOverlayText').textContent = p.pass === 0
-    ? 'Refining with DBS…'
-    : `Refining with DBS… pass ${p.pass}/${p.maxPasses}`
+    ? 'Rendering with DBS…'
+    : `Rendering with DBS… pass ${p.pass}/${p.maxPasses}`
   el<HTMLDivElement>('refineProgressFill').style.width = `${100 * p.fraction}%`
 }
 
-/** Run DBS refine on the active image. Resolves when it finishes, is cancelled, or fails. */
-function startRefine(maxPasses: number): Promise<RefineOutcome> {
-  const img = images.find(i => i.id === activeId)
-  if (dbsRun || !img?.dithered || !img.target) return Promise.resolve('unavailable')
+/**
+ * DBS route: render an image (the active one unless given) with DBS, from its draft towards its panel
+ * target. Resolves when it finishes, is cancelled, or fails.
+ */
+function startRefine(maxPasses: number, img: ImageFile | undefined = activeImage()): Promise<RefineOutcome> {
+  if (route !== 'dbs' || dbsRun || !img?.dithered || !img.target) return Promise.resolve('unavailable')
   const outcome = new Promise<RefineOutcome>(resolve => { settleRefine = resolve })
+  refineOutcome = outcome
   const settle = (o: RefineOutcome) => { settleRefine?.(o); settleRefine = null; refineProgress = null; updateRefineOverlay() }
   refineProgress = { imageId: img.id, pass: 0, maxPasses, fraction: 0 }
   updateRefineOverlay()
 
   const palette = getPaletteVariant(paletteGroupId, calibrationVariantId)
   const before = img.dithered
-  const target = img.target
-  // Highlight lift only changes what DBS aims for; img.target itself stays the pipeline's output
-  const dbsTarget = new ImageData(new Uint8ClampedArray(target.data), target.width, target.height)
-  applyHighlightLift(dbsTarget.data, palette, dbsHighlightLift, dbsLiftTolerance,
-    settings.compressDynamicRange && settings.drcMode === 'whitepoint')
+  const target = img.target // the panel target: highlight lift and gamut mapping are already in it
   const initIdx = indicesFromMeasured(before, palette)
 
-  const run = dbsRefinePool(dbsTarget, initIdx, palette, {
+  const run = dbsRefinePool(target, initIdx, palette, {
     viewingDistanceCm: dbsViewingDistanceCm, ppi: dbsPpi, maxPasses, useMixing: dbsUseMixing,
     onPass: (pass, _accepted, _E, idx) => {
       if (run !== dbsRun) return // cancelled
-      btnRefineDbs.textContent = `Refining… pass ${pass}/${maxPasses} (cancel)`
+      btnRefineDbs.textContent = `Rendering… pass ${pass}/${maxPasses} (cancel)`
       if (refineProgress) { refineProgress.pass = pass; updateRefineOverlay() }
       // Live preview of the result so far; img.dithered stays the pre-refine result until done
       if (img.id === activeId) {
@@ -1550,7 +1760,7 @@ function startRefine(maxPasses: number): Promise<RefineOutcome> {
     },
   })
   dbsRun = run
-  btnRefineDbs.textContent = 'Refining… (click to cancel)'
+  btnRefineDbs.textContent = 'Rendering… (click to cancel)'
 
   run.result.then(({ idx, stats }) => {
     if (run !== dbsRun) return // cancelled
@@ -1559,7 +1769,7 @@ function startRefine(maxPasses: number): Promise<RefineOutcome> {
     img.dithered = measured
     img.ideal = swapToIdeal(measured, palette)
     img.refined = true
-    console.info('DBS refine', stats)
+    console.info('DBS render', stats)
     if (img.id === activeId) {
       refreshDitheredView()
       void showDbsDebug(img, before, measured, palette, stats)
@@ -1569,35 +1779,33 @@ function startRefine(maxPasses: number): Promise<RefineOutcome> {
     settle('done')
   }, (err: unknown) => {
     if (err instanceof DbsCancelled || run !== dbsRun) return
-    console.error('DBS refine failed', err)
+    console.error('DBS render failed', err)
     settle('failed')
     cancelRefine()
-    btnRefineDbs.textContent = '✗ Refine failed'
+    btnRefineDbs.textContent = '✗ Render failed'
     setTimeout(updateRefineButton, 2500)
   })
   return outcome
 }
 
-// Auto Tune: apply the Pre-DBS preset, re-dither, then run a fixed-length DBS refine.
-const AUTO_TUNE_PASSES = 10
-// Near-whites get pulled to the panel's white for the refine (faint tints only; real pale colours, skin and
-// saturated colours are left alone): on seven illustrations it raised white ink in near-white and light-grey
-// areas by 3–7 points without changing pale tints, skin or line art. Set on the slider, so it stays visible.
-const AUTO_TUNE_HIGHLIGHT_LIFT = 50 // %
-btnAutoTune.addEventListener('click', async () => {
-  if (!images.some(i => i.id === activeId)) return
-  btnAutoTune.disabled = true
-  btnAutoTune.textContent = 'Applying Pre-DBS…'
-  setPreset('predbs')
-  // Process now rather than after the debounce, so the refine starts from the Pre-DBS result
-  if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null }
-  await processActive()
-  btnAutoTune.textContent = 'Refining…'
-  setDbsLift(AUTO_TUNE_HIGHLIGHT_LIFT)
-  await startRefine(AUTO_TUNE_PASSES) // progress and cancel live on the Refine button; any settings change cancels it
-  btnAutoTune.disabled = false
-  btnAutoTune.textContent = 'Auto Tune'
-})
+/**
+ * An export or upload must never be the draft. Quick route: the dithered result is final. DBS route: render
+ * the image first unless it already is (or wait for its running render). False = no final result (the
+ * render was cancelled or failed), so nothing should be sent.
+ */
+async function ensureFinal(img: ImageFile, onRendering?: () => void): Promise<boolean> {
+  if (route !== 'dbs') return !!img.ideal
+  if (img.refined && img.ideal) return true
+  if (dbsRun) {
+    // One render at a time: wait for this image's own, give way to nothing else
+    if (refineProgress?.imageId !== img.id || !refineOutcome) return false
+    onRendering?.()
+    return (await refineOutcome) === 'done' && !!img.refined
+  }
+  if (!img.dithered) await processImage(img)
+  onRendering?.()
+  return (await startRefine(dbsMaxPasses, img)) === 'done' && !!img.refined
+}
 
 /**
  * Score the error-diffusion result and the DBS result with the tuners' own metrics against
@@ -1605,10 +1813,11 @@ btnAutoTune.addEventListener('click', async () => {
  * diffusion was close means the tuners' compensation is overshooting under DBS.
  */
 async function showDbsDebug(img: ImageFile, before: ImageData, after: ImageData, palette: Palette, stats: DbsStats) {
-  const bmp = await createImageBitmap(img.original)
-  const reference = buildTuneReference(bmp, img.original.width, img.original.height, displayWidth, displayHeight,
-    resizeMode, img.cropOffsetX, img.cropOffsetY, palette, settings)
-  bmp.close()
+  if (!img.edited) return
+  // The reference: the edited photo in the panel's range, before highlight lift and gamut mapping
+  // (what the result would be on a panel that could show every colour)
+  const reference = applyPanelMapping(imageToLinear(img.edited), img.edited.width, img.edited.height, palette,
+    { ...panelMap, highlightLift: 0, gamutMapping: false })
   if (!img.refined || img.dithered !== after) return // superseded while computing
 
   const refStats = imageStats(reference), edStats = imageStats(before), dbsStats = imageStats(after)
@@ -1631,7 +1840,7 @@ async function showDbsDebug(img: ImageFile, before: ImageData, after: ImageData,
 
   el<HTMLDivElement>('dbgDbsBody').innerHTML = `
     <table class="debug-table">
-      <thead><tr><th></th><th>Target</th><th>Error diff.</th><th>DBS</th></tr></thead>
+      <thead><tr><th></th><th>Photo</th><th>Draft</th><th>DBS</th></tr></thead>
       <tbody>
         <tr><td>Mean C</td><td>${f3(refStats.meanC)}</td><td>${f3(edStats.meanC)}</td><td>${f3(dbsStats.meanC)}</td></tr>
         <tr><td>Mean a</td><td>${f3(refStats.meanA)}</td><td>${f3(edStats.meanA)}</td><td>${f3(dbsStats.meanA)}</td></tr>
@@ -1641,7 +1850,7 @@ async function showDbsDebug(img: ImageFile, before: ImageData, after: ImageData,
       </tbody>
     </table>
     <table class="debug-table">
-      <thead><tr><th></th><th>Target C</th><th>Error diff. C</th><th>DBS C</th><th>Pixels</th></tr></thead>
+      <thead><tr><th></th><th>Photo C</th><th>Draft C</th><th>DBS C</th><th>Pixels</th></tr></thead>
       <tbody>${bandRows}</tbody>
     </table>`
   debugDbs.hidden = false
@@ -1710,8 +1919,10 @@ function updateExportButtons() {
 
 btnDownloadMain.addEventListener('click', async () => {
   const img = images.find(i => i.id === activeId)
+  if (exportRendering) { cancelRefine(); return } // a second click cancels the render it started
   if (!img?.ideal) return
   setExportError(null)
+  if (!await renderForExport(img, btnDownloadMain)) return
   const rotated = applyRotationToImageData(img.ideal)
   if (downloadFormat === 'bmp') {
     downloadBlob(imageDataToBmpBlob(rotated), stripExt(img.name) + '_dithered.bmp')
@@ -1752,18 +1963,23 @@ setBloomin8Status(navigator.bluetooth
 btnSendBloomin8.addEventListener('click', async () => {
   const img = images.find(i => i.id === activeId)
   if (!img?.ideal || bloomin8Sending) return
-  // Taken now: the image on screen can change while the frame wakes up
-  const rotated = applyRotationToImageData(img.ideal)
   bloomin8Sending = true
   updateExportButtons()
   try {
     const { requestFrame, sendToFrame } = await import('./ble/bloomin8')
     const { encodeEl285tw2 } = await import('./export/el285tw2')
-    const data = encodeEl285tw2(rotated)
+    // The chooser first: it needs the click, which a render in between would use up
     if (!bloomin8Frame) {
       setBloomin8Status('Choose your frame in the browser’s list…')
       bloomin8Frame = await requestFrame()
     }
+    // DBS route: never send the draft
+    if (!await ensureFinal(img, () => setBloomin8Status('Rendering with DBS first…'))) {
+      setBloomin8Status('Not sent: the render was cancelled.')
+      return
+    }
+    // Taken now: the image on screen can change while the frame wakes up
+    const data = encodeEl285tw2(applyRotationToImageData(img.ideal))
     const confirmed = await sendToFrame(bloomin8Frame, data, step => setBloomin8Status(BLOOMIN8_STEPS[step]))
     setBloomin8Status(confirmed
       ? 'Sent. The frame accepted the image and should refresh now.'
@@ -2098,6 +2314,15 @@ btnUploadDevice.addEventListener('click', async () => {
     bleError = null
     renderBleStatus()
 
+    // DBS route: never send the draft. Rendering comes after connecting (the device chooser needs the
+    // click) and can outlast the firmware's idle drop, so the link is checked again afterwards; a
+    // remembered device reconnects without the chooser.
+    if (route === 'dbs' && !img.refined) {
+      if (!await ensureFinal(img, () => { btnUploadDevice.textContent = '↑ Rendering…' })) { restoreButton(); return }
+      btnUploadDevice.textContent = '↑ Connecting…'
+      if (!await ensureBleConnection() || !bleState) { restoreButton(); return }
+    }
+
     const toEncode = rotatePixels(img.ideal.data, img.width, img.height, parseInt(bleRotation.value))
 
     if (bleState.protocol === 'opendisplay') {
@@ -2159,44 +2384,50 @@ btnUploadDevice.addEventListener('click', async () => {
   }
 })
 
+// A render started by an export button: the button shows it, and a second click cancels it
+let exportRendering = false
+
+/** DBS route: render before a download if needed, showing it on the button. False = don't export. */
+async function renderForExport(img: ImageFile, button: HTMLButtonElement): Promise<boolean> {
+  if (route !== 'dbs' || img.refined) return true
+  const label = button.textContent
+  exportRendering = true
+  const ok = await ensureFinal(img, () => { button.textContent = 'Rendering… (cancel)' })
+  exportRendering = false
+  button.textContent = label
+  return ok
+}
+
+let zipRunning = false
 btnDownloadZip.addEventListener('click', async () => {
-  const { default: JSZip } = await import('jszip')
-  const zip = new JSZip()
+  if (zipRunning) { cancelRefine(); return } // DBS route: a second click cancels the renders
+  zipRunning = true
+  const label = btnDownloadZip.textContent
+  try {
+    const { default: JSZip } = await import('jszip')
+    const zip = new JSZip()
 
-  for (const img of images) {
-    // Process if not yet done
-    if (!img.dithered) {
-      const palette = getPaletteVariant(paletteGroupId, calibrationVariantId)
-      const bmp = await createImageBitmap(img.original)
-      const r = runPipeline({
-        source: bmp,
-        srcWidth: img.original.width,
-        srcHeight: img.original.height,
-        dstWidth: displayWidth,
-        dstHeight: displayHeight,
-        resizeMode,
-        cropOffsetX: img.cropOffsetX,
-        cropOffsetY: img.cropOffsetY,
-        palette,
-        settings,
-      })
-      bmp.close()
-      img.dithered = r.measured
-      img.ideal = r.ideal
-      img.target = r.target
-      img.refined = false
-      img.width = displayWidth
-      img.height = displayHeight
+    for (const [k, img] of images.entries()) {
+      // Process if not yet done
+      if (!img.dithered) await processImage(img)
+      // DBS route: every image is rendered, one after the other (about a minute each at 1200×1600)
+      if (route === 'dbs' && !img.refined) {
+        const ok = await ensureFinal(img, () => { btnDownloadZip.textContent = `Rendering ${k + 1}/${images.length}… (cancel)` })
+        if (!ok) return // cancelled (the button, or a settings change) or failed: no half-rendered ZIP
+      }
+      const ideal = img.ideal
+      if (!ideal) continue
+      // The ZIP holds PNGs; they are compact when that is the chosen download format.
+      const blob = await imageDataToBlob(applyRotationToImageData(ideal), downloadFormat === 'png-compact')
+      zip.file(stripExt(img.name) + '_dithered.png', blob)
     }
-    const ideal = img.ideal
-    if (!ideal) continue
-    // The ZIP holds PNGs; they are compact when that is the chosen download format.
-    const blob = await imageDataToBlob(applyRotationToImageData(ideal), downloadFormat === 'png-compact')
-    zip.file(stripExt(img.name) + '_dithered.png', blob)
-  }
 
-  const zipBlob = await zip.generateAsync({ type: 'blob' })
-  downloadBlob(zipBlob, 'opendithering_export.zip')
+    const zipBlob = await zip.generateAsync({ type: 'blob' })
+    downloadBlob(zipBlob, 'opendithering_export.zip')
+  } finally {
+    zipRunning = false
+    btnDownloadZip.textContent = label
+  }
 })
 
 function imageDataToBmpBlob(data: ImageData): Blob {
@@ -2413,6 +2644,8 @@ if (savedKey) {
 
 populateSelects()
 syncSlidersFromSettings()
+syncPanelMapControls()
+applyRouteUi()
 updatePaletteBadge()
 renderSwatches()
 

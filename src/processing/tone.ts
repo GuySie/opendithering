@@ -30,7 +30,7 @@ export const CAP_LIFT_FULL = 4
 export interface ShadowCap { strength: number; neutral: number[] }
 
 /** Lift `pre` (linear RGB) by `scale`; with a cap, move the lifted a/b towards pre's (faded by strength), weighted by how far it was lifted. */
-function liftLinear(pre: number[], scale: number, cap: ShadowCap | null): number[] {
+export function liftLinear(pre: number[], scale: number, cap: ShadowCap | null): number[] {
   const post = [pre[0] * scale, pre[1] * scale, pre[2] * scale]
   if (!cap || scale <= CAP_LIFT_START) return post
   const t = Math.min(1, (scale - CAP_LIFT_START) / (CAP_LIFT_FULL - CAP_LIFT_START))
@@ -170,23 +170,37 @@ export const HIGHLIGHT_TINT_TOLERANCE = 0.025
 // made the gate treat every near-white as tinted on a panel with a tinted white: guysie 7.09" white has
 // chroma 0.022, inside the 0.015–0.025 fade, so neutral greys (0.020) were barely lifted and a faintly cool
 // off-white (0.026, but 0.005 from the panel's white) not at all, while cream (0.012) was.
-export function applyHighlightLift(data: Uint8ClampedArray, palette: Palette, strength: number, tintTolerance = HIGHLIGHT_TINT_TOLERANCE, whiteTintedGreys = false): void {
-  if (strength <= 0) return
+/** One highlight lift's constants: the panel's black/white in OKLab and the tint gate. */
+export interface HighlightLift { strength: number; lo: number; hi: number; Lb: number; Lw: number; aw: number; bw: number; whiteTintedGreys: boolean }
+
+export function makeHighlightLift(palette: Palette, strength: number, tintTolerance = HIGHLIGHT_TINT_TOLERANCE, whiteTintedGreys = false): HighlightLift {
   const hi = Math.max(tintTolerance, 1e-4), lo = 0.6 * hi
   const labs = palette.colors.map(c => ({ c, L: rgbToOklab(...c.measured)[0] })).sort((a, b) => a.L - b.L)
   const Lb = labs[0].L
   const white = labs[labs.length - 1]
   const [Lw, aw, bw] = rgbToOklab(...white.c.measured)
+  return { strength, lo, hi, Lb, Lw, aw, bw, whiteTintedGreys }
+}
+
+/** How far (0–1) the OKLab colour is blended towards the panel's white. */
+export function highlightLiftWeight(h: HighlightLift, L: number, a: number, b: number): number {
+  const t = Math.min(1, Math.max(0, ((L - h.Lb) / (h.Lw - h.Lb) - HIGHLIGHT_KNEE) / (1 - HIGHLIGHT_KNEE)))
+  const k = h.whiteTintedGreys ? L / h.Lw : 0
+  const c = Math.min(1, Math.max(0, (Math.hypot(a - h.aw * k, b - h.bw * k) - h.lo) / (h.hi - h.lo)))
+  return h.strength * t * t * (3 - 2 * t) * (1 - c * c * (3 - 2 * c))
+}
+
+export function applyHighlightLift(data: Uint8ClampedArray, palette: Palette, strength: number, tintTolerance = HIGHLIGHT_TINT_TOLERANCE, whiteTintedGreys = false): void {
+  if (strength <= 0) return
+  const h = makeHighlightLift(palette, strength, tintTolerance, whiteTintedGreys)
+  const { Lw, aw, bw } = h
   const cache = new Map<number, number>()
   for (let i = 0; i < data.length; i += 4) {
     const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
     let v = cache.get(key)
     if (v === undefined) {
       const [L, a, b] = rgbToOklab(data[i], data[i + 1], data[i + 2])
-      const t = Math.min(1, Math.max(0, ((L - Lb) / (Lw - Lb) - HIGHLIGHT_KNEE) / (1 - HIGHLIGHT_KNEE)))
-      const k = whiteTintedGreys ? L / Lw : 0
-      const c = Math.min(1, Math.max(0, (Math.hypot(a - aw * k, b - bw * k) - lo) / (hi - lo)))
-      const u = strength * t * t * (3 - 2 * t) * (1 - c * c * (3 - 2 * c))
+      const u = highlightLiftWeight(h, L, a, b)
       if (u <= 0) {
         v = key
       } else {

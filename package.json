@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "bench": "tsx scripts/benchmark.ts",
-    "check:sec2": "tsx scripts/sec2-check.mts"
+    "check:sec2": "tsx scripts/sec2-check.mts",
+    "check:routes": "tsx scripts/route-check.mts"
   },
   "devDependencies": {
     "@types/pako": "^2.0.4",
