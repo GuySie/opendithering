@@ -1,0 +1,56 @@
+{
+  "spectra6-guysie": {
+    "balanced": "83166b9ef510a605 1a117f3cbe7f6d03",
+    "predbs": "9bb94470689eed58 f10644e9c20a6932",
+    "vivid": "0063e07c17436070 8db1f3cfd730e223",
+    "soft": "49d988178676cb6e 2293ed2db307fcf0",
+    "grayscale": "3e1e4d15a152aaf6 1bac5eb22436b865",
+    "none": "9352b68589138e39 abaabc4bc9e5e65f"
+  },
+  "spectra6-guysie-7in09": {
+    "balanced": "9d96a23b3c7716c8 d3608fcfd52a46c2",
+    "predbs": "701c247eec40db60 01e5daef3da7751c",
+    "vivid": "0063e07c17436070 7753a63aa4f6833c",
+    "soft": "87f4d477d846077c a482ba3749864907",
+    "grayscale": "df1e421643e47166 d99c7b0551df5190",
+    "none": "9352b68589138e39 88110013f2bc8d33"
+  },
+  "bwry-opendisplay": {
+    "balanced": "9034b587aa349d39 e1949f0c210c0221",
+    "predbs": "ebc5898006ae808e 7c18d2b793232148",
+    "vivid": "0063e07c17436070 b896042597d0361e",
+    "soft": "49bc23ac22c1ecaa e60b9504887ffb65",
+    "grayscale": "d518a4441016eb76 8d5ef46f0985e6ef",
+    "none": "9352b68589138e39 141b023b9a808ba9"
+  },
+  "grayscale4-default": {
+    "balanced": "86f5cd08c6a2836e 6312acd9d32ca4bc",
+    "predbs": "4d596806902e30c7 3daea11a366d81af",
+    "vivid": "0063e07c17436070 5511d538fe9ae9d0",
+    "soft": "0b69aa4516075465 91323be79b687a2b",
+    "grayscale": "5e416de0e8148fc1 bb480ced02dd12e8",
+    "none": "9352b68589138e39 274cb3c34c36bae4"
+  },
+  "dbs": {
+    "spectra6-guysie": "a129e47045c73016",
+    "spectra6-guysie-7in09": "5e815f1127caa69d",
+    "edit {\"exposure\":-2}": "e66569b012aca8ae",
+    "edit {\"exposure\":2}": "fea829e0a18b885e",
+    "edit {\"brightness\":-1}": "9e045601e41b3a30",
+    "edit {\"brightness\":1}": "13ec33f07a27fc5a",
+    "edit {\"contrast\":-1}": "9d1a869c38ab0f7f",
+    "edit {\"contrast\":1}": "a549e2132e2e2ef7",
+    "edit {\"shadows\":-1}": "9a157744ccc0172b",
+    "edit {\"shadows\":1}": "06545310badc95e4",
+    "edit {\"temperature\":-1}": "d95753ee585c4ed5",
+    "edit {\"temperature\":1}": "d633bf1b0263156a",
+    "edit {\"tint\":-1}": "09e3edbb04b6bdc0",
+    "edit {\"tint\":1}": "07334bc3cedfbc4c",
+    "edit {\"saturation\":0}": "90560a7f1e8206e1",
+    "edit {\"saturation\":2}": "05e19d0d7f32b76b",
+    "edit {\"clarity\":-1}": "43af25ff3003fbfe",
+    "edit {\"clarity\":1}": "715dcbaf3c3b02fa",
+    "edit {\"exposure\":-2,\"brightness\":-1,\"contrast\":-1,\"shadows\":-1,\"temperature\":-1,\"tint\":-1,\"saturation\":0,\"clarity\":-1}": "2c8ed5c13fbdf817",
+    "edit {\"exposure\":2,\"brightness\":1,\"contrast\":1,\"shadows\":1,\"temperature\":1,\"tint\":1,\"saturation\":2,\"clarity\":1}": "19a36923b53e4f14"
+  }
+}

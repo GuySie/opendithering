@@ -23,6 +23,15 @@
     <!-- ── Sidebar ── -->
     <aside class="sidebar" id="sidebar">
 
+      <div class="route-switch" id="routeSwitch" role="tablist" aria-label="Route">
+        <button class="route-tab" data-route="quick" role="tab" data-tooltip="Classic adjustments, presets and error diffusion. Updates as you change settings.">
+          <strong>Quick dither</strong><span>instant · presets</span>
+        </button>
+        <button class="route-tab" data-route="dbs" role="tab" data-tooltip="Edit the photo, fit it to the panel, then render with DBS: the most faithful result, at the cost of a render that takes a while. Has its own settings; switching replaces everything between Display and Export.">
+          <strong>DBS render</strong><span>best quality · slower</span>
+        </button>
+      </div>
+
       <section class="section">
         <h2>1. Upload</h2>
         <div class="drop-zone" id="dropZone" tabindex="0" role="button" aria-label="Upload images">
@@ -89,11 +98,11 @@
         <div class="palette-swatches" id="paletteSwatches"></div>
       </section>
 
+      <div class="route-body" id="routeQuick">
       <section class="section">
         <h2>3. Preset</h2>
         <div class="preset-buttons" id="tonePresets">
           <button class="preset-btn active" data-preset="balanced">Balanced</button>
-          <button class="preset-btn" data-preset="predbs" data-tooltip="Starting point for DBS refine: Balanced with Panel white point mapping, contrast tone mode at 1.0 (no curve), saturation 1.0, Dizzy as the error-diffusion algorithm DBS starts from, and closest-colour gamut mapping (prevents edge halos without losing saturation). DBS reproduces its target faithfully, so boosts that compensated for error diffusion's losses aren't needed. Add saturation or contrast to taste.">Pre-DBS</button>
           <button class="preset-btn" data-preset="vivid">Vivid</button>
           <button class="preset-btn" data-preset="soft">Soft</button>
           <button class="preset-btn" data-preset="grayscale">Grayscale</button>
@@ -105,9 +114,6 @@
       <section class="section">
         <h2>4. Tone</h2>
 
-        <div class="autotune-row">
-          <button class="btn-secondary" id="btnAutoTune" data-tooltip="Applies the Pre-DBS preset (Panel white point, no tone curve, saturation 1.0, closest-colour gamut mapping, shadow tint limit), sets Highlight lift to 50% and then runs a 10-pass DBS refine using the DBS settings below (viewing distance, PPI). Progress and cancel are on the Refine (DBS) button.">Auto Tune</button>
-        </div>
         <div class="slider-row">
           <label for="sliderExposure" data-tooltip="Linear brightness multiplier applied after tone mapping. 1.0 = unchanged.">Exposure</label>
           <input type="range" id="sliderExposure" min="50" max="200" value="100" step="1" />
@@ -306,40 +312,6 @@
             <span id="errorSpaceSel"></span>
           </div>
         </div>
-        <div class="dbs-block">
-          <div class="autotune-row">
-            <button class="btn-secondary" id="btnRefineDbs" disabled data-tooltip="Direct Binary Search: iteratively improves the current dithered result by toggling and swapping pixels to minimise the error a human eye would see at the viewing distance below. Slow (seconds); click again while running to cancel. Any settings change discards the refinement. ZIP export refines nothing — only the image shown here.">Refine (DBS)</button>
-          </div>
-          <div class="slider-row">
-            <label for="sliderDbsPasses" data-tooltip="DBS: maximum number of passes over the image. Each pass revisits every pixel; DBS stops earlier if a pass changes nothing. More passes refine further (colourful images were still improving at 10) but take proportionally longer.">Passes</label>
-            <input type="range" id="sliderDbsPasses" min="1" max="30" value="10" step="1" />
-            <span class="slider-val" id="valDbsPasses">10</span>
-          </div>
-          <div class="slider-row">
-            <label for="sliderDbsDistance" data-tooltip="DBS: distance you view the panel from. Farther = the eye blurs more, so DBS tolerates finer grain in exchange for more accurate colour.">Viewing distance</label>
-            <input type="range" id="sliderDbsDistance" min="20" max="150" value="40" step="5" />
-            <span class="slider-val" id="valDbsDistance">40 cm</span>
-          </div>
-          <div class="slider-row">
-            <label for="sliderDbsPpi" data-tooltip="DBS: panel pixel density (pixels per inch). Set automatically from the device preset's screen size when known (double-click to restore); set it by hand for Custom. A 7.3&quot; 800×480 panel is ≈128 PPI.">Panel PPI</label>
-            <input type="range" id="sliderDbsPpi" min="50" max="300" value="127" step="1" />
-            <span class="slider-val" id="valDbsPpi">127</span>
-          </div>
-          <div class="slider-row">
-            <label for="sliderDbsLift" data-tooltip="DBS: blends near-white, nearly grey colours towards the panel's white before refining, so light areas stay bright and clean instead of being reproduced with a sprinkling of dark dots. Saturated and darker colours are unaffected. 0% = off.">Highlight lift</label>
-            <input type="range" id="sliderDbsLift" min="0" max="100" value="0" step="5" />
-            <span class="slider-val" id="valDbsLift">0%</span>
-          </div>
-          <div class="slider-row">
-            <label for="sliderDbsLiftTol" data-tooltip="DBS: how tinted a light colour may be and still count as white for Highlight lift (OKLab chroma at which the lift has faded out). Pure whites are ~0.000 and faint off-whites ~0.01; skin (~0.04) and pale blues (~0.03) stay untouched at the default 0.025. Raise it to also whiten more strongly tinted pale areas.">Lift tint tolerance</label>
-            <input type="range" id="sliderDbsLiftTol" min="0" max="80" value="25" step="5" />
-            <span class="slider-val" id="valDbsLiftTol">0.025</span>
-          </div>
-          <label class="checkbox-label" id="rowDbsMixing" hidden data-tooltip="DBS: use how this panel's inks really mix, measured with a spectrophotometer. On the panel, a pixel looks darker or lighter depending on the inks next to it (black next to white loses most of its light, white next to red turns orange). DBS then picks ink patterns that look right on the panel instead of ones that only average right on paper. Only available for calibrations measured this way. Sets the viewing distance to 25 cm: the model makes DBS favour clumps of same-coloured dots, which look coarse at 40 cm. About 1.5–3× slower.">
-            <input type="checkbox" id="checkDbsMixing" checked />
-            Use measured panel mixing
-          </label>
-        </div>
       </section>
 
       <section class="section">
@@ -362,9 +334,139 @@
           </div>
         </div>
       </section>
+      </div>
+
+      <div class="route-body" id="routeDbs" hidden>
+      <section class="section">
+        <h2>3. Edit photo</h2>
+        <p class="route-hint">How this photo should look. Saved per image; everything below works towards it.</p>
+        <fieldset class="edit-fields" id="editFields" disabled>
+          <div class="slider-row">
+            <label for="sliderEditExposure" data-tooltip="Brightens or darkens the whole photo, in stops (+1 = twice the light). Brightening rolls the highlights off towards white instead of clipping them; darkening also dims white, so white areas get dark dots. To change the mood but keep white clean, use Brightness. Double-click to reset.">Exposure</label>
+            <input type="range" id="sliderEditExposure" min="-200" max="200" value="0" step="5" />
+            <span class="slider-val" id="valEditExposure">0.00</span>
+          </div>
+          <div class="slider-row">
+            <label for="sliderEditBrightness" data-tooltip="Moves the midtones lighter or darker. Black and white stay where they are, so white backgrounds stay clean. Double-click to reset.">Brightness</label>
+            <input type="range" id="sliderEditBrightness" min="-100" max="100" value="0" step="1" />
+            <span class="slider-val" id="valEditBrightness">0.00</span>
+          </div>
+          <div class="slider-row">
+            <label for="sliderEditContrast" data-tooltip="More or less difference between light and dark, around mid grey. Black and white stay where they are. Double-click to reset.">Contrast</label>
+            <input type="range" id="sliderEditContrast" min="-100" max="100" value="0" step="1" />
+            <span class="slider-val" id="valEditContrast">0.00</span>
+          </div>
+          <div class="slider-row">
+            <label for="sliderEditShadows" data-tooltip="Opens up (or deepens) the dark tones only. The panel's black is fairly light, so dark detail is the first thing to get lost. Double-click to reset.">Shadows</label>
+            <input type="range" id="sliderEditShadows" min="-100" max="100" value="0" step="1" />
+            <span class="slider-val" id="valEditShadows">0.00</span>
+          </div>
+          <div class="slider-row">
+            <label for="sliderEditTemperature" data-tooltip="White balance: warmer (towards orange) or cooler (towards blue). Double-click to reset.">Temperature</label>
+            <input type="range" id="sliderEditTemperature" min="-100" max="100" value="0" step="1" />
+            <span class="slider-val" id="valEditTemperature">0.00</span>
+          </div>
+          <div class="slider-row">
+            <label for="sliderEditTint" data-tooltip="White balance: towards magenta (positive) or green (negative). Double-click to reset.">Tint</label>
+            <input type="range" id="sliderEditTint" min="-100" max="100" value="0" step="1" />
+            <span class="slider-val" id="valEditTint">0.00</span>
+          </div>
+          <div class="slider-row">
+            <label for="sliderEditSaturation" data-tooltip="Colour strength, with lightness and hue kept (OKLab chroma). 1.0 = unchanged; 0 = grey. DBS reproduces what you set here faithfully, and what the panel can't show is mapped to its closest colour. Double-click to reset.">Saturation</label>
+            <input type="range" id="sliderEditSaturation" min="0" max="200" value="100" step="1" />
+            <span class="slider-val" id="valEditSaturation">1.00</span>
+          </div>
+          <div class="slider-row">
+            <label for="sliderEditClarity" data-tooltip="Local contrast in the midtones: positive makes edges and texture crisper, negative softens. Fades out at black and white. Double-click to reset.">Clarity</label>
+            <input type="range" id="sliderEditClarity" min="-100" max="100" value="0" step="1" />
+            <span class="slider-val" id="valEditClarity">0.00</span>
+          </div>
+          <div class="autotune-row edit-actions">
+            <button class="btn-secondary" id="btnEditReset" data-tooltip="Back to the unedited photo.">Reset edit</button>
+            <button class="btn-secondary" id="btnEditCopyAll" hidden data-tooltip="Use this photo's edit for every loaded image.">Apply to all images</button>
+          </div>
+        </fieldset>
+      </section>
 
       <section class="section">
-        <h2>7. Export</h2>
+        <h2>4. Panel mapping</h2>
+        <p class="route-hint">Fits the edited photo to what this panel can show. Automatic, from the calibration.</p>
+          <div class="slider-row">
+            <label for="sliderDbsLift" data-tooltip="Blends near-white, nearly grey colours towards the panel's white, so light areas stay bright and clean instead of being reproduced with a sprinkling of dark dots. Saturated and darker colours are unaffected. 0% = off. Double-click to reset.">Highlight lift</label>
+            <input type="range" id="sliderDbsLift" min="0" max="100" value="50" step="5" />
+            <span class="slider-val" id="valDbsLift">50%</span>
+          </div>
+        <div class="advanced-panel">
+          <details>
+            <summary>Advanced</summary>
+            <div>
+              <label for="mapModeSelect" data-tooltip="Panel white point: adapts the colour balance to the panel's measured white and compresses brightness into its range, so white lands exactly on the panel's white. Brightness only: compresses brightness but keeps the photo's own colour balance; greys stay neutral, at the cost of coloured dots in white areas when the panel's white is tinted. Off: for images already prepared for this panel.">Mapping</label>
+              <select id="mapModeSelect">
+                <option value="whitepoint">Panel white point</option>
+                <option value="luminance">Brightness only</option>
+                <option value="off">Off (image already prepared)</option>
+              </select>
+            </div>
+            <label class="checkbox-label" data-tooltip="The panel's black is lighter than true black, so near-blacks are lifted to reach it. The lift keeps each colour's balance, which makes a faint tint you can't see in the photo (e.g. a blue-black) into a visible colour. This keeps the photo's colour at the lifted brightness instead. Saturated darks (navy, deep red) are unaffected.">
+              <input type="checkbox" id="checkMapShadowChroma" checked />
+              Limit shadow tint
+            </label>
+            <div class="slider-row" id="rowMapShadowStrength">
+              <label for="sliderMapShadowStrength" data-tooltip="How strongly lifted near-blacks fade towards neutral. 0 keeps the photo's colour at the lifted brightness; higher values fade it further, more for the darkest colours. Above 0.5 there is little further change. Double-click to reset.">Shadow tint strength</label>
+              <input type="range" id="sliderMapShadowStrength" min="0" max="100" value="25" step="1" />
+              <span class="slider-val" id="valMapShadowStrength">0.25</span>
+            </div>
+            <div class="slider-row">
+                <label for="sliderDbsLiftTol" data-tooltip="How tinted a light colour may be and still count as white for Highlight lift (OKLab chroma at which the lift has faded out). Pure whites are ~0.000 and faint off-whites ~0.01; skin (~0.04) and pale blues (~0.03) stay untouched at the default 0.025. Raise it to also whiten more strongly tinted pale areas.">Lift tint tolerance</label>
+                <input type="range" id="sliderDbsLiftTol" min="0" max="80" value="25" step="5" />
+                <span class="slider-val" id="valDbsLiftTol">0.025</span>
+            </div>
+            <label class="checkbox-label" data-tooltip="Moves colours the panel can't show to the closest colour it can, as the last step. Without it, DBS trades the leftover error across edges as halos. No effect on BW, BWR and grayscale palettes.">
+              <input type="checkbox" id="checkMapGamut" checked />
+              Map colours into panel gamut
+            </label>
+            <div class="autotune-row edit-actions">
+              <button class="btn-secondary" id="btnMapReset">Reset panel mapping</button>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="section">
+        <h2>5. Render</h2>
+        <p class="route-hint" id="renderState">The preview is a fast draft. Render for the final result.</p>
+        <div class="autotune-row">
+          <button class="btn-primary" id="btnRefineDbs" disabled data-tooltip="Direct Binary Search: starts from the draft and moves dots until the image, as a human eye sees it at the viewing distance, is as close to the panel target as it can get. Takes from seconds to a few minutes; click again while rendering to cancel. Any change to the edit or the mapping discards the render. Export and upload render first if needed.">Render (DBS)</button>
+        </div>
+        <div class="advanced-panel">
+          <details>
+            <summary>Render settings</summary>
+            <div class="slider-row">
+                <label for="sliderDbsPasses" data-tooltip="DBS: maximum number of passes over the image. Each pass revisits every pixel; DBS stops earlier if a pass changes nothing. More passes refine further (colourful images were still improving at 10) but take proportionally longer.">Passes</label>
+                <input type="range" id="sliderDbsPasses" min="1" max="30" value="10" step="1" />
+                <span class="slider-val" id="valDbsPasses">10</span>
+            </div>
+            <div class="slider-row">
+                <label for="sliderDbsDistance" data-tooltip="DBS: distance you view the panel from. Farther = the eye blurs more, so DBS tolerates finer grain in exchange for more accurate colour.">Viewing distance</label>
+                <input type="range" id="sliderDbsDistance" min="20" max="150" value="40" step="5" />
+                <span class="slider-val" id="valDbsDistance">40 cm</span>
+            </div>
+            <div class="slider-row">
+                <label for="sliderDbsPpi" data-tooltip="DBS: panel pixel density (pixels per inch). Set automatically from the device preset's screen size when known (double-click to restore); set it by hand for Custom. A 7.3&quot; 800×480 panel is ≈128 PPI.">Panel PPI</label>
+                <input type="range" id="sliderDbsPpi" min="50" max="300" value="127" step="1" />
+                <span class="slider-val" id="valDbsPpi">127</span>
+            </div>
+            <label class="checkbox-label" id="rowDbsMixing" hidden data-tooltip="DBS: use how this panel's inks really mix, measured with a spectrophotometer. On the panel, a pixel looks darker or lighter depending on the inks next to it (black next to white loses most of its light, white next to red turns orange). DBS then picks ink patterns that look right on the panel instead of ones that only average right on paper. Only available for calibrations measured this way. Sets the viewing distance to 25 cm: the model makes DBS favour clumps of same-coloured dots, which look coarse at 40 cm. About 1.5–3× slower.">
+                <input type="checkbox" id="checkDbsMixing" checked />
+              Use measured panel mixing
+            </label>
+          </details>
+        </div>
+      </section>
+      </div>
+
+      <section class="section">
+        <h2 id="exportHeading">7. Export</h2>
         <p class="export-hint">Preview uses calibrated colors (realistic). Export uses ideal colors (as device expects).</p>
         <div class="export-row">
           <div class="split-btn">
@@ -421,7 +523,13 @@
 
       <div class="preview-panels" id="previewPanels" hidden>
         <div class="preview-panel">
-          <div class="panel-label">Original</div>
+          <div class="panel-label">
+            <span id="originalPanelLabel">Original</span>
+            <div class="preview-toggle" id="leftViewToggle" hidden>
+              <button class="preview-toggle-btn active" data-view="edited" data-tooltip="Your edit of the photo, before it is fitted to the panel.">Edited</button>
+              <button class="preview-toggle-btn" data-view="target" data-tooltip="The edited photo fitted to the panel: the exact colours the draft and the render aim for.">Panel target</button>
+            </div>
+          </div>
           <div class="canvas-viewport" id="viewportOrig">
             <canvas id="canvasOriginal"></canvas>
             <canvas class="preview-fit" id="canvasOriginalFit"></canvas>
@@ -429,9 +537,10 @@
         </div>
         <div class="preview-panel">
           <div class="panel-label">
+            <span class="badge render-badge" id="renderBadge" hidden>Draft</span>
             <span id="ditheredPanelLabel">As on device</span>
             <span class="badge" id="paletteBadge"></span>
-            <div class="preview-toggle">
+            <div class="preview-toggle" id="ditheredToggle">
               <button class="preview-toggle-btn active" data-mode="calibrated">Calibrated</button>
               <button class="preview-toggle-btn" data-mode="export">Export</button>
             </div>
@@ -442,7 +551,7 @@
             <div class="processing-overlay" id="processingOverlay" hidden>Processing…</div>
             <div class="processing-overlay refine-overlay" id="refineOverlay" hidden>
               <div class="refine-overlay-box">
-                <div id="refineOverlayText">Refining with DBS…</div>
+                <div id="refineOverlayText">Rendering with DBS…</div>
                 <div class="refine-progress"><div class="refine-progress-fill" id="refineProgressFill"></div></div>
               </div>
             </div>
@@ -451,7 +560,7 @@
       </div>
 
       <div id="debugDbs" class="debug-panel" hidden>
-        <div class="debug-header">DBS refine — <span id="dbgDbsSummary"></span></div>
+        <div class="debug-header">DBS render — <span id="dbgDbsSummary"></span></div>
         <div class="debug-body" id="dbgDbsBody"></div>
       </div>
     </main>

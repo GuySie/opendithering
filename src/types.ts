@@ -89,6 +89,56 @@ export interface DitheringAlgorithm {
   dither(src: ImageData, palette: Palette, errorSpace: ColorSpace, distSpace: ColorSpace, strength: number, localVariance?: boolean, extraParams?: Record<string, number>): ImageData
 }
 
+/** Which pipeline an image goes through: today's adjustments + error diffusion, or Edit → Panel mapping → DBS. */
+export type Route = 'quick' | 'dbs'
+
+/**
+ * DBS route, stage 1: the user's edit of the photo, applied to the full-range source before anything
+ * panel-specific (src/processing/edit.ts). Kept per image; presets never touch it.
+ */
+export interface EditSettings {
+  exposure: number     // stops (−2…2), linear light; highlights roll off instead of clipping
+  brightness: number   // −1…1, midtone curve: black and white stay fixed
+  contrast: number     // −1…1, S-curve around mid grey: black and white stay fixed
+  shadows: number      // −1…1, lifts or deepens the dark tones only
+  temperature: number  // −1…1, positive = warmer
+  tint: number         // −1…1, positive = towards magenta
+  saturation: number   // 0…2, OKLab chroma multiplier
+  clarity: number      // −1…1, local contrast in the midtones
+}
+
+export const NEUTRAL_EDIT: EditSettings = {
+  exposure: 0, brightness: 0, contrast: 0, shadows: 0, temperature: 0, tint: 0, saturation: 1, clarity: 0,
+}
+
+/**
+ * DBS route, stage 2: fitting the edited photo to the panel (src/processing/panelmap.ts). Follows from
+ * the calibration, so the defaults are meant to be left alone; one set for all images.
+ */
+export interface PanelMapSettings {
+  mapping: 'whitepoint' | 'luminance' | 'off'  // see "Panel white point mapping"; off = image already prepared for the panel
+  capShadowChroma: boolean
+  shadowChromaStrength: number  // 0–1
+  highlightLift: number         // 0–1, near-whites towards the panel's white
+  liftTolerance: number         // OKLab chroma at which the lift has faded out
+  gamutMapping: boolean         // closest colour in the panel's gamut, always the last step
+}
+
+// What Auto Tune used: Pre-DBS's mapping plus its 50% highlight lift
+export const DEFAULT_PANEL_MAP: PanelMapSettings = {
+  mapping: 'whitepoint', capShadowChroma: true, shadowChromaStrength: 0.25,
+  highlightLift: 0.5, liftTolerance: 0.025, gamutMapping: true,
+}
+
+/** One route's output for an image. */
+export interface RouteResult {
+  dithered: ImageData
+  ideal?: ImageData
+  target?: ImageData
+  edited?: ImageData
+  refined?: boolean
+}
+
 export interface ImageFile {
   id: string
   name: string
@@ -101,6 +151,9 @@ export interface ImageFile {
   height: number  // display target height (after resize)
   cropOffsetX: number // 0–1, position of the crop window within the source image's horizontal overflow (cover/none modes only); 0.5 = centered
   cropOffsetY: number // 0–1, same for vertical overflow
+  edit?: EditSettings // DBS route: this image's edit (absent = neutral)
+  edited?: ImageData  // DBS route: the image after the edit, before panel mapping (left preview)
+  saved?: Partial<Record<Route, RouteResult>> // the other route's last result, put back when switching to it
 }
 
 export const BALANCED_PRESET: ProcessingSettings = {
