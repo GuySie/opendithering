@@ -153,6 +153,8 @@ export interface ImageFile {
   cropOffsetY: number // 0–1, same for vertical overflow
   edit?: EditSettings // DBS route: this image's edit (absent = neutral)
   edited?: ImageData  // DBS route: the image after the edit, before panel mapping (left preview)
+  /** DBS route: how much of the edited photo is outside the panel's gamut (set with `target`) */
+  gamutStats?: { outside: number; meanShift: number; maxShift: number } | null
   saved?: Partial<Record<Route, RouteResult>> // the other route's last result, put back when switching to it
 }
 

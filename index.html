@@ -391,6 +391,7 @@
       <section class="section">
         <h2>4. Panel mapping</h2>
         <p class="route-hint">Fits the edited photo to what this panel can show. Automatic, from the calibration.</p>
+        <p class="route-hint gamut-info" id="mapGamutInfo" hidden data-tooltip="Colours the panel can't make by mixing its inks are moved to the closest colour it can. The more of the photo is outside and the further it is moved, the more the result differs from the photo: mostly very saturated and very light or dark colours. Less saturation or exposure in the edit brings colours back inside."></p>
           <div class="slider-row">
             <label for="sliderDbsLift" data-tooltip="Blends near-white, nearly grey colours towards the panel's white, so light areas stay bright and clean instead of being reproduced with a sprinkling of dark dots. Saturated and darker colours are unaffected. 0% = off. Double-click to reset.">Highlight lift</label>
             <input type="range" id="sliderDbsLift" min="0" max="100" value="50" step="5" />

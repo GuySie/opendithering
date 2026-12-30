@@ -4,11 +4,8 @@ import { DISPLAY_PRESETS, presetPpi } from './displays/presets'
 import { getAllPaletteGroups, getPaletteGroup, getPaletteVariant } from './palettes/index'
 import { getAllAlgorithms } from './dithering/index'
 import { runPipeline, prepareDbs, draftDbs, swapToIdeal } from './processing/pipeline'
-import { imageToLinear, isNeutralEdit } from './processing/edit'
-import { applyPanelMapping } from './processing/panelmap'
+import { isNeutralEdit } from './processing/edit'
 import { getCropWindow } from './processing/resize'
-import { imageStats, loss as colorTuneLoss } from './processing/colortune'
-import { evaluateHueBands, BAND_NAMES } from './processing/huetune'
 import { indicesFromMeasured, measuredFromIndices } from './dithering/dbs'
 import type { DbsStats } from './dithering/dbs'
 import { dbsRefinePool, DbsCancelled } from './dithering/dbs-pool'
@@ -707,6 +704,24 @@ function refreshOriginalView() {
   } else {
     putImageData(canvasOrig, resizeForPreview(img.original, displayWidth, displayHeight, resizeMode, img.cropOffsetX, img.cropOffsetY))
   }
+  updateGamutInfo()
+}
+
+/** "12% of this photo is outside the panel's colours": one line of words for the Panel mapping section and the debug panel. */
+function gamutText(g: NonNullable<ImageFile['gamutStats']>): string {
+  if (g.outside < 0.0005) return 'All of this photo’s colours are within what the panel can show.'
+  const pct = g.outside * 100
+  return `${pct < 1 ? pct.toFixed(1) : Math.round(pct)}% of this photo is outside what the panel can show` +
+    ` (moved by ΔE ${g.meanShift.toFixed(1)} on average, ${g.maxShift.toFixed(1)} at most).`
+}
+
+/** DBS route: say under Panel mapping how much of the active image the panel can't show; it follows the edit live. */
+function updateGamutInfo() {
+  const info = el<HTMLParagraphElement>('mapGamutInfo'), g = activeImage()?.gamutStats
+  info.hidden = route !== 'dbs' || !g
+  if (!g) return
+  info.firstChild ? (info.firstChild.textContent = gamutText(g)) : info.append(gamutText(g))
+  info.classList.toggle('gamut-info-much', g.outside >= 0.25 && g.meanShift >= 3)
 }
 
 // ── Processing ─────────────────────────────────────────────────────────────
@@ -752,9 +767,9 @@ async function processImage(img: ImageFile, staged?: { onTarget: () => void; isS
   img.width = displayWidth
   img.height = displayHeight
   if (route === 'dbs') {
-    const { edited, target } = prepareDbs({ ...input, edit: img.edit ?? NEUTRAL_EDIT, panelMap })
+    const { edited, target, gamut } = prepareDbs({ ...input, edit: img.edit ?? NEUTRAL_EDIT, panelMap })
     srcBitmap.close()
-    img.edited = edited; img.target = target
+    img.edited = edited; img.target = target; img.gamutStats = gamut
     if (staged) {
       staged.onTarget()
       await twoFrames()
@@ -1772,7 +1787,7 @@ function startRefine(maxPasses: number, img: ImageFile | undefined = activeImage
     console.info('DBS render', stats)
     if (img.id === activeId) {
       refreshDitheredView()
-      void showDbsDebug(img, before, measured, palette, stats)
+      showDbsDebug(img, before, measured, palette, stats)
     }
     updateExportButtons()
     updateRefineButton()
@@ -1808,51 +1823,55 @@ async function ensureFinal(img: ImageFile, onRendering?: () => void): Promise<bo
 }
 
 /**
- * Score the error-diffusion result and the DBS result with the tuners' own metrics against
- * the tuners' DRC-only reference. DBS chroma landing above the reference where error
- * diffusion was close means the tuners' compensation is overshooting under DBS.
+ * What a render did, shown under the previews: the render itself (summary line), how close the draft and the
+ * render are to the panel target as the eye model sees them, which inks they use and how finely mixed, and
+ * how much of the photo the panel can't show at all (which no render changes, only the edit).
  */
-async function showDbsDebug(img: ImageFile, before: ImageData, after: ImageData, palette: Palette, stats: DbsStats) {
-  if (!img.edited) return
-  // The reference: the edited photo in the panel's range, before highlight lift and gamut mapping
-  // (what the result would be on a panel that could show every colour)
-  const reference = applyPanelMapping(imageToLinear(img.edited), img.edited.width, img.edited.height, palette,
-    { ...panelMap, highlightLift: 0, gamutMapping: false })
-  if (!img.refined || img.dithered !== after) return // superseded while computing
-
-  const refStats = imageStats(reference), edStats = imageStats(before), dbsStats = imageStats(after)
-  const edHue = evaluateHueBands(reference, before), dbsHue = evaluateHueBands(reference, after)
-  const f3 = (n: number) => n.toFixed(3)
-
+function showDbsDebug(img: ImageFile, before: ImageData, after: ImageData, palette: Palette, stats: DbsStats) {
+  if (!img.refined || img.dithered !== after) return
+  const n = after.width * after.height
   const reduction = (1 - stats.finalE / stats.initialE) * 100
   el<HTMLSpanElement>('dbgDbsSummary').textContent =
-    `${stats.passes} pass${stats.passes !== 1 ? 'es' : ''} · perceived error −${reduction.toFixed(1)}% · ` +
-    `${(stats.ms / 1000).toFixed(1)} s` + (stats.workers ? ` on ${stats.workers} worker${stats.workers !== 1 ? 's' : ''}` : '') +
-    ` · σ ${stats.sigmaLum.toFixed(2)}/${stats.sigmaChroma.toFixed(2)} px`
+    `${stats.passes} pass${stats.passes !== 1 ? 'es' : ''} · ${(stats.ms / 1000).toFixed(1)} s` +
+    (stats.workers ? ` on ${stats.workers} worker${stats.workers !== 1 ? 's' : ''}` : '') +
+    ` · eye blur ${stats.sigmaLum.toFixed(2)}/${stats.sigmaChroma.toFixed(2)} px · ${stats.mixing ? 'measured ink mixing' : 'linear ink mixing'}`
 
-  const bandColors = ['#e74c3c', '#f0c040', '#2ecc71', '#1abc9c', '#3498db', '#9b59b6']
-  const bandRows = BAND_NAMES.map((name, i) => {
-    const ed = edHue.bands[i], db = dbsHue.bands[i]
-    const active = ed.count >= edHue.minPixels
-    const cell = (v: number) => `<td>${active ? f3(v) : '—'}</td>`
-    return `<tr><td><span style="color:${bandColors[i]}">●</span> ${name}</td>${cell(ed.refMeanC)}${cell(ed.dithMeanC)}${cell(db.dithMeanC)}<td>${Math.round(ed.count)}</td></tr>`
-  }).join('')
+  // Ink shares, and how finely the inks are mixed: the share of horizontally or vertically adjacent pixel
+  // pairs that differ (lower = larger clumps of one ink = coarser grain)
+  const tally = (image: ImageData) => {
+    const idx = indicesFromMeasured(image, palette), w = image.width, h = image.height
+    const counts = new Array<number>(palette.colors.length).fill(0)
+    let differing = 0
+    for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
+      counts[idx[i]]++
+      if (x + 1 < w && idx[i] !== idx[i + 1]) differing++
+      if (y + 1 < h && idx[i] !== idx[i + w]) differing++
+    }
+    return { shares: counts.map(c => 100 * c / n), mixed: 100 * differing / (2 * w * h - w - h) }
+  }
+  const draft = tally(before), render = tally(after)
+  const pct = (v: number) => (v > 0 && v < 0.05 ? '<0.1' : v.toFixed(1)) + '%'
+  const inkRows = palette.colors.map((c, i) =>
+    `<tr><td><span style="color:rgb(${c.measured.join(',')})">■</span> ${c.name}</td><td>${pct(draft.shares[i])}</td><td>${pct(render.shares[i])}</td></tr>`).join('')
+
+  // DBS's own measure, per pixel: the eye-filtered difference from the panel target (YyCxCz units, close to ΔE)
+  const seen = (E: number) => Math.sqrt(Math.max(0, E) / n).toFixed(2)
+  const g = img.gamutStats
 
   el<HTMLDivElement>('dbgDbsBody').innerHTML = `
     <table class="debug-table">
-      <thead><tr><th></th><th>Photo</th><th>Draft</th><th>DBS</th></tr></thead>
+      <thead><tr><th>vs panel target</th><th>Draft</th><th>Render</th></tr></thead>
       <tbody>
-        <tr><td>Mean C</td><td>${f3(refStats.meanC)}</td><td>${f3(edStats.meanC)}</td><td>${f3(dbsStats.meanC)}</td></tr>
-        <tr><td>Mean a</td><td>${f3(refStats.meanA)}</td><td>${f3(edStats.meanA)}</td><td>${f3(dbsStats.meanA)}</td></tr>
-        <tr><td>Mean b</td><td>${f3(refStats.meanBv)}</td><td>${f3(edStats.meanBv)}</td><td>${f3(dbsStats.meanBv)}</td></tr>
-        <tr><td>Color-tune loss</td><td class="debug-muted">—</td><td>${f3(colorTuneLoss(refStats, edStats))}</td><td>${f3(colorTuneLoss(refStats, dbsStats))}</td></tr>
-        <tr><td>Hue-tune loss</td><td class="debug-muted">—</td><td>${f3(edHue.loss)}</td><td>${f3(dbsHue.loss)}</td></tr>
+        <tr><td data-tooltip="The difference from the panel target as the eye model sees it at the viewing distance, averaged per pixel (root mean square, in units close to ΔE). This is what the render minimises.">Seen error</td><td>${seen(stats.initialE)}</td><td>${seen(stats.finalE)}</td></tr>
+        <tr><td class="debug-muted">reduction</td><td></td><td>−${reduction.toFixed(1)}%</td></tr>
+        <tr><td data-tooltip="Share of neighbouring pixel pairs with different inks. Lower means larger clumps of one ink, so coarser grain.">Ink changes</td><td>${draft.mixed.toFixed(1)}%</td><td>${render.mixed.toFixed(1)}%</td></tr>
       </tbody>
     </table>
     <table class="debug-table">
-      <thead><tr><th></th><th>Photo C</th><th>Draft C</th><th>DBS C</th><th>Pixels</th></tr></thead>
-      <tbody>${bandRows}</tbody>
-    </table>`
+      <thead><tr><th>Ink</th><th>Draft</th><th>Render</th></tr></thead>
+      <tbody>${inkRows}</tbody>
+    </table>
+    ${g ? `<div class="debug-note">${gamutText(g)}<br>A render can't change this; the edit can.</div>` : ''}`
   debugDbs.hidden = false
 }
 
