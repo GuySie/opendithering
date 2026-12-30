@@ -3,8 +3,11 @@ import { PRESETS, BALANCED_PRESET, NEUTRAL_EDIT, DEFAULT_PANEL_MAP } from './typ
 import { DISPLAY_PRESETS, presetPpi } from './displays/presets'
 import { getAllPaletteGroups, getPaletteGroup, getPaletteVariant } from './palettes/index'
 import { getAllAlgorithms } from './dithering/index'
-import { runPipeline, prepareDbs, draftDbs, swapToIdeal } from './processing/pipeline'
-import { isNeutralEdit } from './processing/edit'
+import { runPipeline, buildDbsTarget, draftDbs, swapToIdeal } from './processing/pipeline'
+import { resizeImage } from './processing/resize'
+import { applyEdit, imageToLinear, linearToImage, isNeutralEdit } from './processing/edit'
+import { applyPanelMapping } from './processing/panelmap'
+import type { GamutStats } from './processing/panelmap'
 import { getCropWindow } from './processing/resize'
 import { indicesFromMeasured, measuredFromIndices } from './dithering/dbs'
 import type { DbsStats } from './dithering/dbs'
@@ -618,18 +621,26 @@ function scheduleFitRender() {
 // Canvas border (1px each side, border-box sizing), see .canvas-viewport canvas
 const FIT_BORDER = 2
 
+/** The size a w×h image has in a pane's fit view: in CSS pixels and in device pixels. Null while the pane has no size. */
+function fitSize(v: FitView, w: number, h: number): { cssW: number; cssH: number; outW: number; outH: number } | null {
+  const availW = v.viewport.clientWidth - FIT_BORDER
+  const availH = v.viewport.clientHeight - FIT_BORDER
+  if (availW <= 0 || availH <= 0) return null
+  const scale = Math.min(1, availW / w, availH / h)
+  const cssW = w * scale, cssH = h * scale
+  const dpr = window.devicePixelRatio || 1
+  return { cssW, cssH, outW: Math.max(1, Math.round(cssW * dpr)), outH: Math.max(1, Math.round(cssH * dpr)) }
+}
+
 function renderFitView(v: FitView) {
   // Zoomed shows the full canvas; the fit view is redrawn on leaving zoom
   // (the viewport resizes back, which the ResizeObserver reports).
   if (zoomed || !v.data) return
   const { width: w, height: h } = v.data
-  const availW = v.viewport.clientWidth - FIT_BORDER
-  const availH = v.viewport.clientHeight - FIT_BORDER
-  if (availW <= 0 || availH <= 0) return
-  const scale = Math.min(1, availW / w, availH / h)
-  const cssW = w * scale, cssH = h * scale
-  const dpr = window.devicePixelRatio || 1
-  const outW = Math.max(1, Math.round(cssW * dpr)), outH = Math.max(1, Math.round(cssH * dpr))
+  const size = fitSize(v, w, h)
+  if (!size) return
+  const { cssW, cssH, outW, outH } = size
+  v.fit.style.imageRendering = ''
   // Enough device pixels for every image pixel: the full canvas shows it
   // exactly, nothing to average.
   if (outW >= w && outH >= h) {
@@ -685,11 +696,15 @@ function refreshDitheredView() {
   const data = showIdealPreview ? img.ideal : img.dithered
   if (data) showDithered(data)
   ditheredPanelLabel.textContent = showIdealPreview ? 'Export file' : 'As on device'
-  // DBS route: say whether this is the fast draft or the finished render
-  const badge = el<HTMLSpanElement>('renderBadge')
+  updateRenderBadge()
+}
+
+/** DBS route: say whether the right picture is the fast draft or the finished render. */
+function updateRenderBadge() {
+  const badge = el<HTMLSpanElement>('renderBadge'), img = activeImage()
   badge.hidden = route !== 'dbs'
-  badge.textContent = img.refined ? 'Rendered' : 'Draft'
-  badge.classList.toggle('rendered', !!img.refined)
+  badge.textContent = img?.refined ? 'Rendered' : 'Draft'
+  badge.classList.toggle('rendered', !!img?.refined)
 }
 
 /**
@@ -736,6 +751,83 @@ function scheduleProcess() {
   debounceTimer = setTimeout(processActive, 120)
 }
 
+// ── DBS route: live preview while a slider is dragged ─────────────────────
+//
+// A full run (edit + panel mapping + draft dither at panel resolution) takes a second or more and blocks the
+// page, so while a slider moves only the left picture is redone, on a copy of the photo shrunk to at most
+// LIVE_MAX_PIXELS. The full run follows when the slider is released (its `change` event).
+
+/** The active image cropped and resized to the panel, kept between runs; and its shrunk copy for live previews. */
+let dbsSource: {
+  key: string
+  resized: ImageData
+  live: { key: string; lin: Float32Array; width: number; height: number; cssW: number; cssH: number } | null
+} | null = null
+const dbsSourceKey = (img: ImageFile) =>
+  `${img.id}|${displayWidth}x${displayHeight}|${resizeMode}|${img.cropOffsetX},${img.cropOffsetY}`
+
+const LIVE_MAX_PIXELS = 200_000
+let livePending = false
+
+/** Redraw the left picture from the shrunk copy with the current edit and mapping. False if that isn't possible now. */
+function renderLivePreview(): boolean {
+  const img = activeImage(), v = fitViews[0]
+  if (route !== 'dbs' || zoomed || !img || !dbsSource || dbsSource.key !== dbsSourceKey(img)) return false
+  const { width: w, height: h } = dbsSource.resized
+  const fit = fitSize(v, w, h)
+  if (!fit) return false
+  const shrink = Math.min(1, Math.sqrt(LIVE_MAX_PIXELS / (fit.outW * fit.outH)))
+  const lw = Math.max(1, Math.round(fit.outW * shrink)), lh = Math.max(1, Math.round(fit.outH * shrink))
+  const key = `${lw}x${lh}`
+  if (dbsSource.live?.key !== key) {
+    const small = lw < w || lh < h ? downscaleLinear(dbsSource.resized, lw, lh) : dbsSource.resized
+    dbsSource.live = { key, lin: imageToLinear(small), width: small.width, height: small.height, cssW: fit.cssW, cssH: fit.cssH }
+  }
+  const live = dbsSource.live
+  const lin = new Float32Array(live.lin), edit = img.edit ?? NEUTRAL_EDIT
+  if (!isNeutralEdit(edit)) applyEdit(lin, live.width, live.height, edit)
+  const palette = getPaletteVariant(paletteGroupId, calibrationVariantId)
+  const stats: { gamut: GamutStats | null } = { gamut: null }
+  const target = applyPanelMapping(lin, live.width, live.height, palette, panelMap, stats)
+  const shown = leftView === 'target' ? target : linearToImage(lin, live.width, live.height)
+
+  // Shown through the fit canvas, stretched to the size the picture has on screen; the next full run's
+  // putImageData() redraws it properly (renderedKey no longer matches)
+  v.fit.width = live.width
+  v.fit.height = live.height
+  v.fit.getContext('2d')!.putImageData(shown, 0, 0)
+  v.fit.style.width = `${fit.cssW + FIT_BORDER}px`
+  v.fit.style.height = `${fit.cssH + FIT_BORDER}px`
+  v.fit.style.imageRendering = 'auto'
+  v.renderedKey = 'live'
+  v.viewport.classList.add('fit-active')
+
+  img.gamutStats = stats.gamut
+  updateGamutInfo()
+  return true
+}
+
+/**
+ * A slider of the DBS route moved (not yet released): show it on the left picture at once and leave the
+ * full run to commitLive(). The right picture is dimmed, since it no longer matches. Falls back to a full
+ * run when there is no live preview to draw (zoomed in, or the image hasn't been processed yet).
+ */
+function previewLive() {
+  const img = activeImage()
+  if (!img) return
+  cancelRefine()
+  if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null }
+  processGen++
+  if (zoomed || !dbsSource || dbsSource.key !== dbsSourceKey(img)) { scheduleProcess(); return }
+  viewportDith.classList.add('stale')
+  if (livePending) return
+  livePending = true
+  requestAnimationFrame(() => {
+    livePending = false
+    if (!renderLivePreview()) scheduleProcess()
+  })
+}
+
 const twoFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
 
 /** Drop an image's result in the current route. */
@@ -767,8 +859,13 @@ async function processImage(img: ImageFile, staged?: { onTarget: () => void; isS
   img.width = displayWidth
   img.height = displayHeight
   if (route === 'dbs') {
-    const { edited, target, gamut } = prepareDbs({ ...input, edit: img.edit ?? NEUTRAL_EDIT, panelMap })
+    const key = dbsSourceKey(img)
+    if (dbsSource?.key !== key) {
+      dbsSource = { key, resized: resizeImage(srcBitmap, img.original.width, img.original.height, displayWidth, displayHeight,
+        resizeMode, img.cropOffsetX, img.cropOffsetY), live: null }
+    }
     srcBitmap.close()
+    const { edited, target, gamut } = buildDbsTarget(dbsSource.resized, palette, img.edit ?? NEUTRAL_EDIT, panelMap)
     img.edited = edited; img.target = target; img.gamutStats = gamut
     if (staged) {
       staged.onTarget()
@@ -803,6 +900,7 @@ async function processActive() {
   if (!finished) return // settings changed again meanwhile: the run scheduled for that takes over
 
   // The left preview shows the resized version (so both panels match dimensions)
+  viewportDith.classList.remove('stale')
   refreshOriginalView()
   refreshDitheredView()
   updateRefineButton()
@@ -1376,22 +1474,35 @@ function syncPanelMapControls() {
 }
 
 /** Change the panel mapping: every image's DBS-route result is stale. */
-function setPanelMap(change: Partial<PanelMapSettings>) {
+function setPanelMap(change: Partial<PanelMapSettings>, live = false) {
   panelMap = { ...panelMap, ...change }
   syncPanelMapControls()
+  if (live) {
+    // Dragging: preview on the active image now, redo everything on release (commitPanelMap)
+    const img = activeImage()
+    if (img) img.refined = false
+    updateRefineButton(); updateRenderBadge()
+    debugDbs.hidden = true
+    previewLive()
+    return
+  }
   invalidateRoute(); scheduleProcess()
 }
+const commitPanelMap = () => { invalidateRoute(); scheduleProcess() }
 
 el<HTMLInputElement>('sliderDbsLift').addEventListener('input', () =>
-  setPanelMap({ highlightLift: parseInt(el<HTMLInputElement>('sliderDbsLift').value) / 100 }))
+  setPanelMap({ highlightLift: parseInt(el<HTMLInputElement>('sliderDbsLift').value) / 100 }, true))
+el<HTMLInputElement>('sliderDbsLift').addEventListener('change', commitPanelMap)
 el<HTMLInputElement>('sliderDbsLift').addEventListener('dblclick', () => setPanelMap({ highlightLift: DEFAULT_PANEL_MAP.highlightLift }))
 makeValEditable(el<HTMLSpanElement>('valDbsLift'), 0, 100, 0, v => setPanelMap({ highlightLift: Math.round(v) / 100 }), v => `${Math.round(v)}%`)
 el<HTMLInputElement>('sliderDbsLiftTol').addEventListener('input', () =>
-  setPanelMap({ liftTolerance: parseInt(el<HTMLInputElement>('sliderDbsLiftTol').value) / 1000 }))
+  setPanelMap({ liftTolerance: parseInt(el<HTMLInputElement>('sliderDbsLiftTol').value) / 1000 }, true))
+el<HTMLInputElement>('sliderDbsLiftTol').addEventListener('change', commitPanelMap)
 el<HTMLInputElement>('sliderDbsLiftTol').addEventListener('dblclick', () => setPanelMap({ liftTolerance: DEFAULT_PANEL_MAP.liftTolerance }))
 makeValEditable(el<HTMLSpanElement>('valDbsLiftTol'), 0, 0.08, 3, v => setPanelMap({ liftTolerance: Math.round(v * 1000) / 1000 }))
 el<HTMLInputElement>('sliderMapShadowStrength').addEventListener('input', () =>
-  setPanelMap({ shadowChromaStrength: parseInt(el<HTMLInputElement>('sliderMapShadowStrength').value) / 100 }))
+  setPanelMap({ shadowChromaStrength: parseInt(el<HTMLInputElement>('sliderMapShadowStrength').value) / 100 }, true))
+el<HTMLInputElement>('sliderMapShadowStrength').addEventListener('change', commitPanelMap)
 el<HTMLInputElement>('sliderMapShadowStrength').addEventListener('dblclick', () => setPanelMap({ shadowChromaStrength: DEFAULT_PANEL_MAP.shadowChromaStrength }))
 makeValEditable(el<HTMLSpanElement>('valMapShadowStrength'), 0, 1, 2, v => setPanelMap({ shadowChromaStrength: v }))
 mapModeSelect.addEventListener('change', () => setPanelMap({ mapping: mapModeSelect.value as PanelMapSettings['mapping'] }))
@@ -1419,19 +1530,35 @@ function syncEditControls() {
 }
 
 /** Change the active image's edit: only that image's result is stale. */
-function setEdit(change: Partial<EditSettings>) {
+function setEdit(change: Partial<EditSettings>, live = false) {
   const img = activeImage()
   if (!img) return
   img.edit = { ...(img.edit ?? NEUTRAL_EDIT), ...change }
   syncEditControls()
-  clearResult(img)
   debugDbs.hidden = true
+  if (live) {
+    // Dragging: the left picture follows now, the result is redone on release (commitEdit)
+    img.refined = false
+    updateRefineButton(); updateRenderBadge()
+    previewLive()
+    return
+  }
+  clearResult(img)
+  scheduleProcess()
+}
+
+/** The slider was released: do the full run for the edit it left. */
+function commitEdit() {
+  const img = activeImage()
+  if (!img) return
+  clearResult(img)
   scheduleProcess()
 }
 
 for (const [id, key, scale] of EDIT_SLIDERS) {
   const slider = el<HTMLInputElement>(`sliderEdit${id}`)
-  slider.addEventListener('input', () => setEdit({ [key]: parseInt(slider.value) / scale }))
+  slider.addEventListener('input', () => setEdit({ [key]: parseInt(slider.value) / scale }, true))
+  slider.addEventListener('change', commitEdit)
   slider.addEventListener('dblclick', () => setEdit({ [key]: NEUTRAL_EDIT[key] }))
   makeValEditable(el<HTMLSpanElement>(`valEdit${id}`), parseInt(slider.min) / scale, parseInt(slider.max) / scale, 2, v => setEdit({ [key]: v }))
 }
