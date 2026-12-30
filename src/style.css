@@ -563,6 +563,8 @@ select:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 1p
   image-rendering: auto;
 }
 .canvas-viewport.fit-active:not(.zoomed) canvas.preview-fit { display: block; }
+/* The right picture while a slider is being dragged: it shows the settings from before the drag */
+.canvas-viewport.stale canvas { opacity: 0.45; transition: opacity 0.15s; }
 .canvas-viewport.fit-active:not(.zoomed) canvas:not(.preview-fit) { display: none; }
 /* Unzoomed: shrink to fit both axes of the viewport (so a portrait image
    never forces the pane taller than the available space), and frame the
