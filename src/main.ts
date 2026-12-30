@@ -8,6 +8,7 @@ import { resizeImage } from './processing/resize'
 import { applyEdit, imageToLinear, linearToImage, isNeutralEdit, clarityRadius } from './processing/edit'
 import { applyPanelMapping } from './processing/panelmap'
 import type { GamutStats } from './processing/panelmap'
+import type { DbsPrepRequest, DbsPrepReply } from './processing/dbsprep.worker'
 import { getCropWindow } from './processing/resize'
 import { indicesFromMeasured, measuredFromIndices } from './dithering/dbs'
 import type { DbsStats } from './dithering/dbs'
@@ -852,6 +853,7 @@ function previewLive() {
   cancelRefine()
   if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null }
   processGen++
+  procOverlay.hidden = true // a full run that was under way has just been stopped
   if (!dbsSource || dbsSource.key !== dbsSourceKey(img)) { scheduleProcess(); return }
   viewportDith.classList.add('stale')
   if (livePending) return
@@ -867,6 +869,91 @@ const twoFrames = () => new Promise(r => requestAnimationFrame(() => requestAnim
 /** Drop an image's result in the current route. */
 function clearResult(img: ImageFile) {
   img.dithered = null; img.refined = false; img.edited = undefined
+}
+
+// ── DBS route: the full run in a worker ───────────────────────────────────
+//
+// Edit, panel mapping and the draft dither take about a second at 1200×1600 (several at 2160×3060), so
+// they run in a worker (processing/dbsprep.worker.ts) and the page stays usable meanwhile. One run at a
+// time; a run that is no longer wanted is stopped by terminating the worker (cancelPrep), and a fresh
+// worker is started for the next one.
+
+let prepWorker: Worker | null = null
+let prepBroken = false // the worker couldn't be started or crashed: stay on the main thread from then on
+let prepSeq = 0
+let prepRun: {
+  id: number; imageId: string; gen: number
+  promise: Promise<'done' | 'cancelled' | 'failed'>
+  settle: (outcome: 'done' | 'cancelled' | 'failed') => void
+} | null = null
+
+function prepWorkerInstance(): Worker | null {
+  if (prepBroken) return null
+  if (!prepWorker) {
+    try {
+      prepWorker = new Worker(new URL('./processing/dbsprep.worker.ts', import.meta.url), { type: 'module' })
+    } catch {
+      prepBroken = true
+      return null
+    }
+  }
+  return prepWorker
+}
+
+/** Stop the full run in flight, if any; whoever awaits it gets 'cancelled'. */
+function cancelPrep() {
+  if (!prepRun) return
+  const run = prepRun
+  prepRun = null
+  prepWorker?.terminate()
+  prepWorker = null
+  run.settle('cancelled')
+}
+
+/**
+ * Run edit → panel mapping → draft for one image in the worker and store the results on the image.
+ * `onTarget` is called when the edited photo and the panel target are in (before the draft). A second call
+ * for the same image and settings joins the run in flight; a call for anything else replaces it.
+ * 'failed' means there is no worker to run it: the caller does the work itself.
+ */
+function runPrep(img: ImageFile, resized: ImageData, palette: Palette, edit: EditSettings, onTarget?: () => void): Promise<'done' | 'cancelled' | 'failed'> {
+  if (prepRun && prepRun.imageId === img.id && prepRun.gen === processGen) return prepRun.promise
+  cancelPrep()
+  const worker = prepWorkerInstance()
+  if (!worker) return Promise.resolve('failed')
+
+  const id = ++prepSeq, { width, height } = resized
+  let settle!: (outcome: 'done' | 'cancelled' | 'failed') => void
+  const promise = new Promise<'done' | 'cancelled' | 'failed'>(resolve => { settle = resolve })
+  const run = { id, imageId: img.id, gen: processGen, promise, settle }
+  prepRun = run
+
+  worker.onmessage = (e: MessageEvent<DbsPrepReply>) => {
+    if (prepRun !== run || e.data.id !== id) return
+    const reply = e.data
+    // ImageData wants its own ArrayBuffer type; the buffers come from the worker as plain ones
+    const image = (data: Uint8ClampedArray) => new ImageData(data as Uint8ClampedArray<ArrayBuffer>, width, height)
+    if (reply.stage === 'target') {
+      img.edited = reply.edited ? image(reply.edited) : resized
+      img.target = image(reply.target)
+      img.gamutStats = reply.gamut
+      onTarget?.()
+    } else {
+      img.dithered = image(reply.measured); img.ideal = image(reply.ideal)
+      prepRun = null
+      settle('done')
+    }
+  }
+  worker.onerror = () => {
+    if (prepRun !== run) return
+    prepRun = null
+    prepBroken = true
+    prepWorker?.terminate(); prepWorker = null
+    settle('failed')
+  }
+  const request: DbsPrepRequest = { id, width, height, pixels: resized.data, palette, edit, panelMap }
+  worker.postMessage(request) // structured clone: the worker gets its own copy of the pixels
+  return promise
 }
 
 /**
@@ -899,7 +986,12 @@ async function processImage(img: ImageFile, staged?: { onTarget: () => void; isS
         resizeMode, img.cropOffsetX, img.cropOffsetY), live: null }
     }
     srcBitmap.close()
-    const { edited, target, gamut } = buildDbsTarget(dbsSource.resized, palette, img.edit ?? NEUTRAL_EDIT, panelMap)
+    const resized = dbsSource.resized, edit = img.edit ?? NEUTRAL_EDIT
+    const viaWorker = await runPrep(img, resized, palette, edit, staged?.onTarget)
+    if (viaWorker === 'cancelled') return false
+    if (viaWorker === 'done') return true
+    // No worker (it failed to start or crashed): the same work on this thread
+    const { edited, target, gamut } = buildDbsTarget(resized, palette, edit, panelMap)
     img.edited = edited; img.target = target; img.gamutStats = gamut
     if (staged) {
       staged.onTarget()
@@ -1852,6 +1944,7 @@ function invalidateAll() {
 // ── DBS refine ────────────────────────────────────────────────────────────
 
 function cancelRefine() {
+  cancelPrep()
   settleRefine?.('cancelled'); settleRefine = null
   refineProgress = null; updateRefineOverlay()
   if (!dbsRun) return
@@ -1978,7 +2071,7 @@ async function ensureFinal(img: ImageFile, onRendering?: () => void): Promise<bo
     onRendering?.()
     return (await refineOutcome) === 'done' && !!img.refined
   }
-  if (!img.dithered) await processImage(img)
+  if (!img.dithered && !(await processImage(img))) return false
   onRendering?.()
   return (await startRefine(dbsMaxPasses, img)) === 'done' && !!img.refined
 }
@@ -2589,7 +2682,7 @@ btnDownloadZip.addEventListener('click', async () => {
 
     for (const [k, img] of images.entries()) {
       // Process if not yet done
-      if (!img.dithered) await processImage(img)
+      if (!img.dithered && !(await processImage(img))) return // a settings change stopped it
       // DBS route: every image is rendered, one after the other (about a minute each at 1200×1600)
       if (route === 'dbs' && !img.refined) {
         const ok = await ensureFinal(img, () => { btnDownloadZip.textContent = `Rendering ${k + 1}/${images.length}… (cancel)` })
