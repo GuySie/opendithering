@@ -5,7 +5,7 @@ import { getAllPaletteGroups, getPaletteGroup, getPaletteVariant } from './palet
 import { getAllAlgorithms } from './dithering/index'
 import { runPipeline, buildDbsTarget, draftDbs, swapToIdeal } from './processing/pipeline'
 import { resizeImage } from './processing/resize'
-import { applyEdit, imageToLinear, linearToImage, isNeutralEdit } from './processing/edit'
+import { applyEdit, imageToLinear, linearToImage, isNeutralEdit, clarityRadius } from './processing/edit'
 import { applyPanelMapping } from './processing/panelmap'
 import type { GamutStats } from './processing/panelmap'
 import { getCropWindow } from './processing/resize'
@@ -772,7 +772,8 @@ let livePending = false
 /** Redraw the left picture from the shrunk copy with the current edit and mapping. False if that isn't possible now. */
 function renderLivePreview(): boolean {
   const img = activeImage(), v = fitViews[0]
-  if (route !== 'dbs' || zoomed || !img || !dbsSource || dbsSource.key !== dbsSourceKey(img)) return false
+  if (route !== 'dbs' || !img || !dbsSource || dbsSource.key !== dbsSourceKey(img)) return false
+  if (zoomed) return renderLiveZoomed(img, dbsSource.resized)
   const { width: w, height: h } = dbsSource.resized
   const fit = fitSize(v, w, h)
   if (!fit) return false
@@ -808,6 +809,39 @@ function renderLivePreview(): boolean {
 }
 
 /**
+ * Zoomed in, the pane shows the full-size canvas at 1:1, so the live preview redoes only the part of the
+ * photo that is in view, at full resolution, and draws it over that part of the canvas. A margin around it
+ * gives clarity's blur its neighbours. The out-of-gamut line waits for the full run (this is not the whole photo).
+ */
+function renderLiveZoomed(img: ImageFile, resized: ImageData): boolean {
+  const { width: w, height: h } = resized
+  if (canvasOrig.width !== w || canvasOrig.height !== h) return false
+  const x0 = Math.max(0, Math.floor(panX)), y0 = Math.max(0, Math.floor(panY))
+  const x1 = Math.min(w, Math.ceil(panX + viewportOrig.clientWidth)), y1 = Math.min(h, Math.ceil(panY + viewportOrig.clientHeight))
+  if (x1 <= x0 || y1 <= y0) return false
+  const edit = img.edit ?? NEUTRAL_EDIT, radius = clarityRadius(w, h)
+  const m = edit.clarity !== 0 ? 2 * radius + 1 : 0 // two box-blur passes reach 2·radius
+  const cx0 = Math.max(0, x0 - m), cy0 = Math.max(0, y0 - m), cx1 = Math.min(w, x1 + m), cy1 = Math.min(h, y1 + m)
+  const cw = cx1 - cx0, ch = cy1 - cy0
+
+  const lin = imageToLinear(cropImage(resized, cx0, cy0, cw, ch))
+  if (!isNeutralEdit(edit)) applyEdit(lin, cw, ch, edit, radius)
+  const palette = getPaletteVariant(paletteGroupId, calibrationVariantId)
+  const shown = leftView === 'target' ? applyPanelMapping(lin, cw, ch, palette, panelMap) : linearToImage(lin, cw, ch)
+  canvasOrig.getContext('2d')!.putImageData(shown, cx0, cy0, x0 - cx0, y0 - cy0, x1 - x0, y1 - y0)
+  return true
+}
+
+function cropImage(src: ImageData, x: number, y: number, w: number, h: number): ImageData {
+  const out = new ImageData(w, h)
+  for (let row = 0; row < h; row++) {
+    const o = ((y + row) * src.width + x) * 4
+    out.data.set(src.data.subarray(o, o + w * 4), row * w * 4)
+  }
+  return out
+}
+
+/**
  * A slider of the DBS route moved (not yet released): show it on the left picture at once and leave the
  * full run to commitLive(). The right picture is dimmed, since it no longer matches. Falls back to a full
  * run when there is no live preview to draw (zoomed in, or the image hasn't been processed yet).
@@ -818,7 +852,7 @@ function previewLive() {
   cancelRefine()
   if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null }
   processGen++
-  if (zoomed || !dbsSource || dbsSource.key !== dbsSourceKey(img)) { scheduleProcess(); return }
+  if (!dbsSource || dbsSource.key !== dbsSourceKey(img)) { scheduleProcess(); return }
   viewportDith.classList.add('stale')
   if (livePending) return
   livePending = true
