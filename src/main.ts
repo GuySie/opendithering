@@ -871,9 +871,10 @@ function clearResult(img: ImageFile) {
   img.dithered = null; img.refined = false; img.edited = undefined
 }
 
-// ── DBS route: the full run in a worker ───────────────────────────────────
+// ── The full run in a worker ──────────────────────────────────────────────
 //
-// Edit, panel mapping and the draft dither take about a second at 1200×1600 (several at 2160×3060), so
+// The DBS route's edit, panel mapping and draft dither, or the Quick route's adjustments and dither, take
+// about a second at 1200×1600 (several at 2160×3060), so
 // they run in a worker (processing/dbsprep.worker.ts) and the page stays usable meanwhile. One run at a
 // time; a run that is no longer wanted is stopped by terminating the worker (cancelPrep), and a fresh
 // worker is started for the next one.
@@ -911,12 +912,13 @@ function cancelPrep() {
 }
 
 /**
- * Run edit → panel mapping → draft for one image in the worker and store the results on the image.
- * `onTarget` is called when the edited photo and the panel target are in (before the draft). A second call
+ * Run one image's pipeline after the resize (`job`: the DBS route's edit → panel mapping → draft, or the
+ * Quick route's adjustments → dither) in the worker and store the results on the image.
+ * `onTarget` is called when the target is in (DBS: with the edited photo), before the dither. A second call
  * for the same image and settings joins the run in flight; a call for anything else replaces it.
  * 'failed' means there is no worker to run it: the caller does the work itself.
  */
-function runPrep(img: ImageFile, resized: ImageData, palette: Palette, edit: EditSettings, onTarget?: () => void): Promise<'done' | 'cancelled' | 'failed'> {
+function runPrep(img: ImageFile, resized: ImageData, palette: Palette, job: DbsPrepRequest['job'], onTarget?: () => void): Promise<'done' | 'cancelled' | 'failed'> {
   if (prepRun && prepRun.imageId === img.id && prepRun.gen === processGen) return prepRun.promise
   cancelPrep()
   const worker = prepWorkerInstance()
@@ -934,7 +936,7 @@ function runPrep(img: ImageFile, resized: ImageData, palette: Palette, edit: Edi
     // ImageData wants its own ArrayBuffer type; the buffers come from the worker as plain ones
     const image = (data: Uint8ClampedArray) => new ImageData(data as Uint8ClampedArray<ArrayBuffer>, width, height)
     if (reply.stage === 'target') {
-      img.edited = reply.edited ? image(reply.edited) : resized
+      img.edited = job.route === 'quick' ? undefined : reply.edited ? image(reply.edited) : resized
       img.target = image(reply.target)
       img.gamutStats = reply.gamut
       onTarget?.()
@@ -951,7 +953,7 @@ function runPrep(img: ImageFile, resized: ImageData, palette: Palette, edit: Edi
     prepWorker?.terminate(); prepWorker = null
     settle('failed')
   }
-  const request: DbsPrepRequest = { id, width, height, pixels: resized.data, palette, edit, panelMap }
+  const request: DbsPrepRequest = { id, width, height, pixels: resized.data, palette, job }
   worker.postMessage(request) // structured clone: the worker gets its own copy of the pixels
   return promise
 }
@@ -979,15 +981,18 @@ async function processImage(img: ImageFile, staged?: { onTarget: () => void; isS
   img.refined = false
   img.width = displayWidth
   img.height = displayHeight
+  // The resized photo is kept between runs (both routes), so only the first run after a change of image,
+  // size, resize mode or crop pays for the canvas resize
+  const key = dbsSourceKey(img)
+  if (dbsSource?.key !== key) {
+    dbsSource = { key, resized: resizeImage(srcBitmap, img.original.width, img.original.height, displayWidth, displayHeight,
+      resizeMode, img.cropOffsetX, img.cropOffsetY), live: null }
+  }
+  const resized = dbsSource.resized
   if (route === 'dbs') {
-    const key = dbsSourceKey(img)
-    if (dbsSource?.key !== key) {
-      dbsSource = { key, resized: resizeImage(srcBitmap, img.original.width, img.original.height, displayWidth, displayHeight,
-        resizeMode, img.cropOffsetX, img.cropOffsetY), live: null }
-    }
     srcBitmap.close()
-    const resized = dbsSource.resized, edit = img.edit ?? NEUTRAL_EDIT
-    const viaWorker = await runPrep(img, resized, palette, edit, staged?.onTarget)
+    const edit = img.edit ?? NEUTRAL_EDIT
+    const viaWorker = await runPrep(img, resized, palette, { route: 'dbs', edit, panelMap }, staged?.onTarget)
     if (viaWorker === 'cancelled') return false
     if (viaWorker === 'done') return true
     // No worker (it failed to start or crashed): the same work on this thread
@@ -1001,6 +1006,8 @@ async function processImage(img: ImageFile, staged?: { onTarget: () => void; isS
     const r = draftDbs(target, palette)
     img.dithered = r.measured; img.ideal = r.ideal
   } else {
+    const viaWorker = await runPrep(img, resized, palette, { route: 'quick', settings })
+    if (viaWorker !== 'failed') { srcBitmap.close(); return viaWorker === 'done' }
     const r = runPipeline({ ...input, settings })
     srcBitmap.close()
     img.dithered = r.measured; img.ideal = r.ideal; img.target = r.target; img.edited = undefined
