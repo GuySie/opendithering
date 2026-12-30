@@ -152,8 +152,11 @@ export function clarityRadius(w: number, h: number): number {
   return Math.max(2, Math.round(Math.min(w, h) / 250))
 }
 
-/** Apply the edit in place to float linear RGB (3 values per pixel). */
-export function applyEdit(lin: Float32Array, width: number, height: number, e: EditSettings): void {
+/**
+ * Apply the edit in place to float linear RGB (3 values per pixel). `clarityPx` overrides the clarity radius,
+ * for a crop of a larger image (the radius depends on the whole image's size).
+ */
+export function applyEdit(lin: Float32Array, width: number, height: number, e: EditSettings, clarityPx?: number): void {
   if (isNeutralEdit(e)) return
   const n = width * height
 
@@ -189,7 +192,7 @@ export function applyEdit(lin: Float32Array, width: number, height: number, e: E
   if (e.clarity !== 0) {
     const L = new Float32Array(n)
     for (let i = 0, j = 0; i < n; i++, j += 3) L[i] = Math.cbrt(LR * lin[j] + LG * lin[j + 1] + LB * lin[j + 2])
-    const r = clarityRadius(width, height)
+    const r = clarityPx ?? clarityRadius(width, height)
     const blurred = boxBlurPlane(boxBlurPlane(L, width, height, r), width, height, r)
     for (let i = 0, j = 0; i < n; i++, j += 3) {
       const v = L[i]
