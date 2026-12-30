@@ -1,9 +1,19 @@
 import type { Palette, PanelMapSettings } from '../types'
-import { rec709Luminance, linearToOklab, oklabToLinear } from './colorspace'
+import { rec709Luminance, linearToOklab, oklabToLinear, rgbToOklab } from './colorspace'
 import { linearToSrgb8 } from './edit'
 import { liftLinear, panelWhiteAdaptation, makeHighlightLift, highlightLiftWeight, CAP_LIFT_START, HIGHLIGHT_KNEE } from './tone'
 import type { ShadowCap } from './tone'
-import { applyGamutMapping } from './gamut'
+import { applyGamutMapping, buildGamut } from './gamut'
+
+/** How much of a mapped photo the panel can't show (null for palettes without a colour gamut: BW, greys). */
+export interface GamutStats {
+  /** Share of pixels (0–1) whose colour is outside the panel's gamut after white point, range and lift */
+  outside: number
+  /** Mean OKLab ΔE×100 those pixels are moved by to get inside */
+  meanShift: number
+  /** The largest such move */
+  maxShift: number
+}
 
 // DBS route, stage 2: fit the edited photo (float linear RGB, 3 values per pixel) to the panel and return
 // the 8-bit target that the draft dither and DBS both aim for. One pass in float, rounded once:
@@ -18,7 +28,9 @@ import { applyGamutMapping } from './gamut'
 
 const LR = 0.2126729, LG = 0.7151522, LB = 0.0721750
 
-export function applyPanelMapping(lin: Float32Array, width: number, height: number, palette: Palette, s: PanelMapSettings): ImageData {
+/** `stats.gamut` is filled in when a `stats` object is passed (also when gamut mapping is switched off). */
+export function applyPanelMapping(lin: Float32Array, width: number, height: number, palette: Palette, s: PanelMapSettings,
+  stats?: { gamut: GamutStats | null }): ImageData {
   const out = new ImageData(width, height), d = out.data
   const blackColor = palette.colors.find(c => c.name === 'black') ?? palette.colors[0]
   const whiteColor = palette.colors.find(c => c.name === 'white') ?? palette.colors[palette.colors.length - 1]
@@ -72,6 +84,33 @@ export function applyPanelMapping(lin: Float32Array, width: number, height: numb
     d[i] = linearToSrgb8(r); d[i + 1] = linearToSrgb8(g); d[i + 2] = linearToSrgb8(b); d[i + 3] = 255
   }
 
-  if (s.gamutMapping) applyGamutMapping(d, palette, 0.5, 'nearest')
+  if (stats) {
+    const mapped = new Uint8ClampedArray(d)
+    applyGamutMapping(mapped, palette, 0.5, 'nearest')
+    stats.gamut = buildGamut(palette) ? gamutStats(d, mapped) : null
+    if (s.gamutMapping) d.set(mapped)
+  } else if (s.gamutMapping) {
+    applyGamutMapping(d, palette, 0.5, 'nearest')
+  }
   return out
+}
+
+/** Compare an image before and after gamut mapping: mapping only moves colours that were outside. */
+function gamutStats(before: Uint8ClampedArray, after: Uint8ClampedArray): GamutStats {
+  const shifts = new Map<number, number>() // per colour that moved: OKLab ΔE×100
+  let outside = 0, sum = 0, max = 0
+  for (let i = 0; i < before.length; i += 4) {
+    if (before[i] === after[i] && before[i + 1] === after[i + 1] && before[i + 2] === after[i + 2]) continue
+    const key = (before[i] << 16) | (before[i + 1] << 8) | before[i + 2]
+    let dE = shifts.get(key)
+    if (dE === undefined) {
+      const p = rgbToOklab(before[i], before[i + 1], before[i + 2]), q = rgbToOklab(after[i], after[i + 1], after[i + 2])
+      dE = 100 * Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2])
+      shifts.set(key, dE)
+    }
+    outside++; sum += dE
+    if (dE > max) max = dE
+  }
+  const n = before.length / 4
+  return { outside: outside / n, meanShift: outside ? sum / outside : 0, maxShift: max }
 }

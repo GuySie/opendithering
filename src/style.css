@@ -108,6 +108,8 @@ body[data-route="dbs"] {
 .route-body[hidden] { display: none; }
 .route-body .section h2 { color: var(--accent); }
 .route-hint { color: var(--text-muted); font-size: 0.78rem; margin: -0.5rem 0 0.75rem; }
+.gamut-info { color: var(--text); }
+.gamut-info-much { color: #e0a040; }
 .edit-fields { border: none; min-width: 0; }
 .edit-fields:disabled { opacity: 0.45; }
 .edit-actions { margin-top: 0.875rem; flex-wrap: wrap; }
@@ -695,6 +697,8 @@ select:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 1p
 .debug-table td:first-child,
 .debug-table th:first-child { text-align: left; padding-left: 0; }
 .debug-muted { color: var(--text-muted); }
+.debug-note { max-width: 22rem; line-height: 1.5; font-family: inherit; }
+.debug-table td[data-tooltip] { cursor: help; text-decoration: underline dotted; }
 .debug-loss-row { margin-top: 6px; }
 
 /* ── Cascade device select ── */

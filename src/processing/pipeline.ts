@@ -2,6 +2,7 @@ import type { ProcessingSettings, Palette, ResizeMode, EditSettings, PanelMapSet
 import { PRE_DBS_PRESET } from '../types'
 import { imageToLinear, linearToImage, applyEdit, isNeutralEdit } from './edit'
 import { applyPanelMapping } from './panelmap'
+import type { GamutStats } from './panelmap'
 import { resizeImage } from './resize'
 import { compressDynamicRange, applyToneMapping, applySaturation, applyHueSatBands, applyExposure, applyChannelGains, applyClarity, mapToPanelWhitePoint } from './tone'
 import { getAlgorithm } from '../dithering/index'
@@ -68,19 +69,24 @@ export interface DbsPipelineResult extends PipelineResult {
   edited: ImageData
 }
 
+/** The edited photo, the panel target, and how much of the photo is outside the panel's gamut. */
+export interface DbsTarget { edited: ImageData; target: ImageData; gamut: GamutStats | null }
+
 /** Stages 1 and 2 on an already resized image: the edited photo and the panel target. No canvas needed. */
-export function buildDbsTarget(resized: ImageData, palette: Palette, edit: EditSettings, panelMap: PanelMapSettings): { edited: ImageData; target: ImageData } {
+export function buildDbsTarget(resized: ImageData, palette: Palette, edit: EditSettings, panelMap: PanelMapSettings): DbsTarget {
   const lin = imageToLinear(resized)
   let edited = resized
   if (!isNeutralEdit(edit)) {
     applyEdit(lin, resized.width, resized.height, edit)
     edited = linearToImage(lin, resized.width, resized.height)
   }
-  return { edited, target: applyPanelMapping(lin, resized.width, resized.height, palette, panelMap) }
+  const stats: { gamut: GamutStats | null } = { gamut: null }
+  const target = applyPanelMapping(lin, resized.width, resized.height, palette, panelMap, stats)
+  return { edited, target, gamut: stats.gamut }
 }
 
 /** Resize, then stages 1 and 2: fast (no dithering), so the app can show the edit before the draft is ready. */
-export function prepareDbs(input: DbsPipelineInput): { edited: ImageData; target: ImageData } {
+export function prepareDbs(input: DbsPipelineInput): DbsTarget {
   const { source, srcWidth, srcHeight, dstWidth, dstHeight, resizeMode, cropOffsetX, cropOffsetY, palette, edit, panelMap } = input
   const resized = resizeImage(source, srcWidth, srcHeight, dstWidth, dstHeight, resizeMode, cropOffsetX, cropOffsetY)
   return buildDbsTarget(resized, palette, edit, panelMap)
